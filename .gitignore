@@ -1,0 +1,11 @@
+# Python and build outputs
+__pycache__/
+*.egg-info/
+build/
+dist/
+.venv/
+# scripts/install.sh's build directory
+.build/
+# Datasets (README: data/<dataset>/ by default) and runs (README: runs/...)
+/data/
+/runs/

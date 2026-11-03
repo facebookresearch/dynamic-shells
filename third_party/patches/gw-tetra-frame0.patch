@@ -1,0 +1,24 @@
+Tetra-NeRF's tetra_triangulation in Gaussian Wrapping (`submodules/tetra_triangulation`, github.com/diego1401/GaussianWrapping
+@ f443b28; MIT, LICENSE there), built for Panoptic frame 0 against any torch: the C++ ABI is torch's own
+(pip's torch uses the CXX11 ABI; the original hard-codes the old one), the CUDA headers are on the C++ include
+path (they came from a conda environment's include directory), and under MSVC the GCC-only flags are replaced by
+their MSVC counterparts. scripts/install.sh and scripts/install.ps1 apply it to a copy in .build/.
+
+diff --git a/cmake/FindTorch.cmake b/cmake/FindTorch.cmake
+index db55741..f746bcc 100755
+--- a/cmake/FindTorch.cmake
++++ b/cmake/FindTorch.cmake
+@@ -31,4 +31,10 @@ include_directories(${TORCH_INCLUDE_DIRS})
+ link_directories(${TORCH_LIBRARY_DIRS})
+ set(TORCH_LIBRARIES c10 torch torch_cpu torch_python)
+ string(APPEND CMAKE_CUDA_FLAGS " -D__CUDA_NO_HALF_OPERATORS__ -D__CUDA_NO_HALF_CONVERSIONS__ -D__CUDA_NO_HALF2_OPERATORS__ --expt-relaxed-constexpr --compiler-options '-fPIC' -O3 --use_fast_math")
+-string(APPEND CMAKE_CXX_FLAGS " -Wno-deprecated-declarations -D_GLIBCXX_USE_CXX11_ABI=0")
+\ No newline at end of file
++execute_process(COMMAND "${PYTHON_EXECUTABLE}" -c "import torch; print(int(torch._C._GLIBCXX_USE_CXX11_ABI),end='')" COMMAND_ERROR_IS_FATAL ANY OUTPUT_VARIABLE TORCH_CXX11_ABI)
++include_directories(${CUDA_TOOLKIT_ROOT_DIR}/include)
++if(MSVC)
++  string(APPEND CMAKE_CXX_FLAGS " /wd4996 /bigobj")
++else()
++  string(APPEND CMAKE_CXX_FLAGS " -Wno-deprecated-declarations -D_GLIBCXX_USE_CXX11_ABI=${TORCH_CXX11_ABI}")
++endif()
+\ No newline at end of file

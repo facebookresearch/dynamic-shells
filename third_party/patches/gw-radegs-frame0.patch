@@ -1,0 +1,28 @@
+Gaussian Wrapping's RaDe-GS rasterizer (`submodules/diff-gaussian-rasterization`, github.com/diego1401/GaussianWrapping
+@ f443b28; Inria/MPII Gaussian-Splatting License, LICENSE.md there) installed as `diff_gaussian_rasterization_radegs`:
+Dynamic 3D Gaussians' rasterizer is also named `diff_gaussian_rasterization`, and both live in one environment.
+gw-frame0.patch points Gaussian Wrapping's imports at the new name. scripts/install.sh applies it to a copy in .build/.
+
+diff --git a/diff_gaussian_rasterization/__init__.py b/diff_gaussian_rasterization_radegs/__init__.py
+similarity index 100%
+rename from diff_gaussian_rasterization/__init__.py
+rename to diff_gaussian_rasterization_radegs/__init__.py
+diff --git a/setup.py b/setup.py
+index bb7220d..5a1c059 100644
+--- a/setup.py
++++ b/setup.py
+@@ -15,11 +15,11 @@ import os
+ os.path.dirname(os.path.abspath(__file__))
+ 
+ setup(
+-    name="diff_gaussian_rasterization",
+-    packages=['diff_gaussian_rasterization'],
++    name="diff_gaussian_rasterization_radegs",
++    packages=['diff_gaussian_rasterization_radegs'],
+     ext_modules=[
+         CUDAExtension(
+-            name="diff_gaussian_rasterization._C",
++            name="diff_gaussian_rasterization_radegs._C",
+             sources=[
+             "cuda_rasterizer/rasterizer_impl.cu",
+             "cuda_rasterizer/forward.cu",

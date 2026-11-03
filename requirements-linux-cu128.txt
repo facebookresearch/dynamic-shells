@@ -1,0 +1,37 @@
+# Linux / CUDA 12.8 dependency set. Install torch first from its own index:
+#   pip install torch==2.8.0+cu128 torchvision==0.23.0+cu128 \
+#       --index-url https://download.pytorch.org/whl/cu128
+# gsplat is compiled last by scripts/install.sh. No RAPIDS/cupy: SoM patch 0001 falls back to
+# sklearn/numpy.
+
+opencv-python-headless
+imageio
+imageio-ffmpeg
+matplotlib
+tensorboard
+scikit-learn   # KMeans/HDBSCAN stand-in for cuml
+scipy
+plyfile  # Panoptic frame 0 (Gaussian Wrapping): point clouds
+einops  # Panoptic frame 0 (Gaussian Wrapping's renderers)
+dacite  # Panoptic frame 0 (Gaussian Wrapping's _sof rasterizer)
+tqdm
+trimesh
+embreex  # trimesh's Embree ray casting (the LiDAR and separation evaluations)
+scikit-image  # marching cubes of the carried TSDF evaluation
+xatlas==0.0.11  # the UV atlas of the post-processing texture (milo/uvtex.py)
+jaxtyping
+roma
+ninja
+setuptools>=70.1  # the CUDA extensions' builds (bdist_wheel) on Python 3.10 and 3.11
+pytorch-msssim
+loguru
+tyro
+torchmetrics
+splines==0.3.2
+pyyaml
+rich
+
+# Pinned: nerfview 0.0.3 is the last release with the Viewer API SoM's trainer,
+# validator and renderer use; 0.1.x is not compatible.
+nerfview==0.0.3
+viser==0.2.23

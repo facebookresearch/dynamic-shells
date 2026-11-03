@@ -1,0 +1,3737 @@
+Panoptic frame 0, as a patch on Gaussian Wrapping's `gaussian_wrapping/` package (github.com/diego1401/GaussianWrapping
+@ f443b28; Inria/MPII Gaussian-Splatting License, LICENSE.md there). What it adds to Gaussian Wrapping's train.py:
+- Panoptic (Dynamic 3D Gaussians' layout) as a dataset: `-s SCENE --frame T` reads that frame's 27 training cameras
+  from train_meta.json and initialises from the dataset's init_pt_cld.npz; `--respect_principal_point`;
+- per-camera exposure compensation (`--exposure_compensation`), a cap on the Gaussian count (`--N_max_gaussians`),
+  resumable checkpoints (`--resume_ckpt_dir`, `--ckpt_minutes`) and the seed from GW_SEED;
+- the shell terms of the one-recipe frame 0, off unless asked: the isosurface loss (`--isosurface_consistency`,
+  configs/isosurface_consistency/ds.yaml: tau pair in [0.1, 0.95], normal-corrected gap), and on the mesh in the loop
+  the tet-shape and Laplacian terms (`--milo_shape_weight`, `--milo_laplacian_weight`), with `--milo_sdf_init`;
+  the transmittance pruning code is imported by train.py and stays off;
+- the normal field from iteration 3,000 without its densification (configs/normal_field/default_densification_off.yaml).
+- Gaussian Wrapping's RaDe-GS rasterizer imported as `diff_gaussian_rasterization_radegs` (gw-radegs-frame0.patch),
+  since Dynamic 3D Gaussians' rasterizer has its old name in the same environment.
+scripts/install.sh applies it to a copy in .build/gw-frame0/; scripts/frame0.py runs it.
+
+diff --git a/gaussian_wrapping/arguments/__init__.py b/gaussian_wrapping/arguments/__init__.py
+index c01ee97..fc43b9e 100644
+--- a/gaussian_wrapping/arguments/__init__.py
++++ b/gaussian_wrapping/arguments/__init__.py
+@@ -58,6 +58,15 @@ class ModelParams(ParamGroup):
+         self.llff = 8
+         self.kernel_size = 0.0  # Added
+         self.use_unbounded_opacity = False
++        # Honor the per-camera principal point (cx, cy) from the dataset; off keeps the centered default.
++        self.respect_principal_point = False
++        # >0: append N background points uniform in the scene sphere (dome points3D is human-only).
++        self.random_background_points = 0
++        # --- Dynamic3DGaussians (multi-view video) dataset ---
++        self.frame = 0               # timestep to fit
++        self.use_seg_mask = False    # attach seg PNG as alpha -> foreground-only photometric supervision
++        self.seg_filter_init = False # keep only foreground points (seg col) in the init cloud
++        self.init_ply = ""          # replaces init_pt_cld.npz (e.g. a per-frame proxy cloud for --frame > 0)
+         super().__init__(parser, "Loading Parameters", sentinel)
+ 
+     def extract(self, args):
+@@ -93,6 +102,7 @@ class OptimizationParams(ParamGroup):
+         self.densify_from_iter = 500
+         self.densify_until_iter = 15_000
+         self.densify_grad_threshold = 0.0002
++        self.min_opacity = 0.05  # opacity prune floor for densify_and_prune (0.05 = prior hardcoded value).
+         self.random_background = False
+         self.appearance_embeddings_lr = 0.001
+         self.appearance_network_lr = 0.001
+diff --git a/gaussian_wrapping/configs/isosurface_consistency/ds.yaml b/gaussian_wrapping/configs/isosurface_consistency/ds.yaml
+new file mode 100644
+index 0000000..222d210
+--- /dev/null
++++ b/gaussian_wrapping/configs/isosurface_consistency/ds.yaml
+@@ -0,0 +1,12 @@
++# Isosurface loss in Dynamic Shells' exact form (dynamic_shells/losses/geometry/isosurface.py,
++# configs/recipe.yaml geometry.isosurface): tau1 < tau2 per pixel ~ U[0.1, 0.95] (the kernel's resolvable band),
++# raw depth gap (no log), times the detached slab factor |<r,n>|/r_z of the near crossing's normal
++# (normal-correct), pixels with |<r,n>| < cos_min rejected; cos_min 0: every ray, as in both fits.
++# Weight via --isosurface_consistency_factor (Dynamic Shells: 0.05). Start = the static protocol's 15k.
++start_iter: 15000
++tau_lo: 0.1
++tau_hi: 0.95
++min_gap: 1.0e-3
++log_compress: false
++normal_correct: true
++cos_min: 0.0
+diff --git a/gaussian_wrapping/configs/normal_field/default_densification_off.yaml b/gaussian_wrapping/configs/normal_field/default_densification_off.yaml
+new file mode 100644
+index 0000000..438af06
+--- /dev/null
++++ b/gaussian_wrapping/configs/normal_field/default_densification_off.yaml
+@@ -0,0 +1,65 @@
++# Default normal-field config with DENSIFICATION OFF — the canonical choice for frame-0 / static
++# MILo fits.
++#
++# Why densification off: normal-field densification (the `default_regular_densification.yaml` variant,
++# window 22k-26k) degraded the static frame-0 mesh into a coarse over-extended enclosing shell.
++# Use `default_regular_densification.yaml` only when you explicitly want to (re)test densification.
++#
++# start_iter: 3000 is LOAD-BEARING — the alignment loss must train the (zero-seeded) sign feature
++# BEFORE MILo first reads convert_features_to_normals() at its carve iter; a MILo read before the
++# sign trains off its 0 seed collapses every pivot onto the Gaussian center.
++# use_smallest_axis: false -> n_gaussian_features = 4.
++
++# General
++start_iter: 3_000
++
++# Pivots
++std_factor: 3.0
++
++# Normal field alignment
++use_normal_field_alignment: true
++align_with_rendered_normals: false
++align_with_rendered_median_depths: true
++align_with_rendered_expected_depths: false
++depth_ratio_for_alignment: 0.6
++normal_field_alignment_weight: 0.05
++
++# Normal computation mode
++use_smallest_axis: false
++
++# Pivots management
++enforce_back_pivots_to_be_occluded: false
++enforce_back_pivots_to_be_occluded_weight: 0.005
++enforce_front_pivots_to_be_visible: false
++enforce_front_pivots_to_be_visible_weight: 0.005
++
++# Gaussian flattening
++enforce_gaussian_flattening: false
++enforce_gaussian_flattening_weight: 0.05
++
++# SDF
++use_sdf: false
++enforce_sdf_and_normal_field_consistency: false
++enforce_sdf_and_normal_field_consistency_weight: 0.05
++
++# Densification — OFF (persistent cloud count comes from the main radegs densification only,
++# which ends at --densify_until_iter < MILo start). These params are inert while use_densification
++# is false; kept so the schema matches default_regular_densification.yaml.
++use_densification: false
++start_iter_densification: 4_000
++end_iter_densification: 5_500
++densify_every_n_iterations: 1000
++densification_normalization_method: "count"
++densification_normal_to_use: "median_depth"
++densification_normal_errors_quantile: 0.05
++maintain_constant_volume: true
++
++reset_normals_after_densification: false
++reset_normal_directions: true
++reset_normal_signs: true
++
++# Pruning — OFF
++use_pruning: false
++start_iter_pruning: 4_500
++end_iter_pruning: 4_505
++prune_every_n_iterations: 1000
+diff --git a/gaussian_wrapping/extraction/pivots.py b/gaussian_wrapping/extraction/pivots.py
+index 9d0e3e5..e689ed9 100644
+--- a/gaussian_wrapping/extraction/pivots.py
++++ b/gaussian_wrapping/extraction/pivots.py
+@@ -17,6 +17,8 @@ def get_intersecting_pivots_from_normals(
+     rotation: Optional[torch.Tensor]=None,
+     use_smallest_axis_as_normal: bool = False,
+     sdf_function: Optional[Callable]=None,
++    canonical_normals: Optional[torch.Tensor]=None,
++    rotation_0: Optional[torch.Tensor]=None,
+ ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+     """
+     Get pivots from Gaussians based on their learned normals.
+@@ -35,6 +37,12 @@ def get_intersecting_pivots_from_normals(
+         rotation (Optional[torch.Tensor], optional): _description_. Defaults to None.
+         use_smallest_axis_as_normal (bool, optional): _description_. Defaults to False.
+         sdf_function (Optional[Callable], optional): _description_. Defaults to None.
++        canonical_normals (Optional[torch.Tensor], optional): Frozen t0 world-frame
++            oriented learnable normal n0 (N_gaussians, 3). When provided (and not using the smallest
++            axis), the pivot direction is n0 carried by the relative rotation since t0:
++            n_hat_t = R(rot_t) R(rot_0)^T n0, so it tracks the live pose. Defaults to None.
++        rotation_0 (Optional[torch.Tensor], optional): Frozen t0 rotation quaternion
++            (N_gaussians, 4) used to build R(rot_0) for the relative-rotation term. Defaults to None.
+ 
+     Raises:
+         ValueError: If gaussians or xyz, scaling and rotation are not provided.
+@@ -73,6 +81,21 @@ def get_intersecting_pivots_from_normals(
+             dim=1
+         )  # (N_gaussians, 1, 3)
+         normals = normals.squeeze(1)  # (N_gaussians, 3)
++    elif canonical_normals is not None:
++        # Carry the frozen t0 world-frame learnable normal by the relative
++        # rotation R(rot_t) R(rot_0)^T (build_rotation is world-from-local, so the inverse
++        # is the transpose) so the pivot axis rotates with the live pose instead of staying
++        # pinned in world frame. The magnitude collapses to the frozen t0 std automatically.
++        assert rotation_0 is not None, "canonical_normals requires rotation_0"
++        assert canonical_normals.shape == (xyz.shape[0], 3), (
++            f"canonical_normals must be (N_gaussians, 3), got {tuple(canonical_normals.shape)} "
++            f"for {xyz.shape[0]} Gaussians (stale count after a densify/prune?)"
++        )
++        rel_rotation = torch.bmm(
++            build_rotation(rotation),  # (N_gaussians, 3, 3) = R(rot_t)
++            build_rotation(rotation_0).transpose(-1, -2),  # (N_gaussians, 3, 3) = R(rot_0)^T
++        )  # (N_gaussians, 3, 3)
++        normals = torch.bmm(rel_rotation, canonical_normals.unsqueeze(-1)).squeeze(-1)  # (N_gaussians, 3)
+     else:
+         if normals is None:
+             normals = gaussians.convert_features_to_normals()  # (N_gaussians, 3)
+diff --git a/gaussian_wrapping/gaussian_renderer/__init__.py b/gaussian_wrapping/gaussian_renderer/__init__.py
+index fa8c60c..1459af4 100644
+--- a/gaussian_wrapping/gaussian_renderer/__init__.py
++++ b/gaussian_wrapping/gaussian_renderer/__init__.py
+@@ -32,7 +32,7 @@ def render_old(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tens
+     """
+  
+     # Create zero tensor. We will use it to make pytorch return gradients of the 2D (screen-space) means
+-    from diff_gaussian_rasterization import GaussianRasterizationSettings, GaussianRasterizer
++    from diff_gaussian_rasterization_radegs import GaussianRasterizationSettings, GaussianRasterizer
+     screenspace_points = torch.zeros_like(pc.get_xyz, dtype=pc.get_xyz.dtype, requires_grad=True, device="cuda") + 0
+     try:
+         screenspace_points.retain_grad()
+diff --git a/gaussian_wrapping/gaussian_renderer/ours.py b/gaussian_wrapping/gaussian_renderer/ours.py
+index cd4a263..bb02e46 100644
+--- a/gaussian_wrapping/gaussian_renderer/ours.py
++++ b/gaussian_wrapping/gaussian_renderer/ours.py
+@@ -6,6 +6,23 @@ from scene.cameras import Camera
+ from scene.gaussian_model import GaussianModel
+ 
+ 
++# Fraction of scene_extent used as the median-depth window on large-extent scenes.
++SAMPLE_RANGE_EXTENT_SCALE = 0.05
++# The rasterizer's compiled SAMPLE_RANGE (TRAINING build); only overridden when scaling exceeds it.
++COMPILED_SAMPLE_RANGE = 0.4
++
++
++def _resolve_sample_range(viewpoint_camera, sample_range):
++    """None -> SAMPLE_RANGE_EXTENT_SCALE*scene_extent when that exceeds COMPILED_SAMPLE_RANGE, else 0.0."""
++    if sample_range is not None:
++        return float(sample_range)
++    ext = getattr(viewpoint_camera, "scene_extent", None)
++    if not ext:
++        return 0.0
++    scaled = SAMPLE_RANGE_EXTENT_SCALE * float(ext)
++    return scaled if scaled > COMPILED_SAMPLE_RANGE else 0.0
++
++
+ def render_ours(
+     viewpoint_camera, 
+     pc : GaussianModel, 
+@@ -15,14 +32,17 @@ def render_ours(
+     scaling_modifier = 1.0, 
+     require_coord : bool = False,
+     require_depth : bool = True,
++    sample_range : Optional[float] = None,
+     colors_precomp : Optional[torch.Tensor]=None,
+ ):
+     """
+-    Render the scene. 
+-    
++    Render the scene.
++
+     Background tensor (bg_color) must be on GPU!
+     """
+ 
++    sample_range = _resolve_sample_range(viewpoint_camera, sample_range)
++
+     # Set up rasterization configuration
+     tanfovx = math.tan(viewpoint_camera.FoVx * 0.5)
+     tanfovy = math.tan(viewpoint_camera.FoVy * 0.5)
+@@ -49,7 +69,8 @@ def render_ours(
+         campos=viewpoint_camera.camera_center,
+         prefiltered=False,
+         require_depth = require_depth,
+-        debug=pipe.debug
++        debug=pipe.debug,
++        sample_range=sample_range,
+     )
+ 
+     rasterizer = GaussianRasterizer(raster_settings=raster_settings)
+@@ -174,12 +195,14 @@ def integrate_ours(points3D, viewpoint_camera, pc : GaussianModel, pipe, kernel_
+             "inside": inside}
+     
+     
+-def sample_depth_with_ours(points3D, viewpoint_camera: Camera, pc : GaussianModel, pipe : torch.Tensor, kernel_size : float, scaling_modifier = 1.0):
++def sample_depth_with_ours(points3D, viewpoint_camera: Camera, pc : GaussianModel, pipe : torch.Tensor, kernel_size : float, scaling_modifier = 1.0, sample_range : Optional[float] = None):
++
++    sample_range = _resolve_sample_range(viewpoint_camera, sample_range)
+ 
+     # Set up rasterization configuration
+     tanfovx = math.tan(viewpoint_camera.FoVx * 0.5)
+     tanfovy = math.tan(viewpoint_camera.FoVy * 0.5)
+-    
++
+     active_sg_degree = 0
+ 
+         
+@@ -199,6 +222,7 @@ def sample_depth_with_ours(points3D, viewpoint_camera: Camera, pc : GaussianMode
+         prefiltered=False,
+         debug=pipe.debug,
+         require_depth = True,
++        sample_range=sample_range,
+     )
+ 
+     rasterizer = GaussianRasterizer(raster_settings=raster_settings)
+diff --git a/gaussian_wrapping/gaussian_renderer/ours_stochastic.py b/gaussian_wrapping/gaussian_renderer/ours_stochastic.py
+new file mode 100644
+index 0000000..ca3f981
+--- /dev/null
++++ b/gaussian_wrapping/gaussian_renderer/ours_stochastic.py
+@@ -0,0 +1,188 @@
++from typing import Optional
++import math
++import torch
++from diff_gaussian_rasterization_ours_stochastic import GaussianRasterizationSettings, GaussianRasterizer
++from scene.cameras import Camera
++from scene.gaussian_model import GaussianModel
++
++
++# Mirrors gaussian_renderer/ours.py exactly, except it threads `tau` (the per-ray
++# transmittance/vacancy crossing level the depth isosurface is sliced at) into the
++# rasterizer. tau=0.5 reproduces `ours` byte-for-byte; tau<0.5 -> deeper surface,
++# tau>0.5 -> nearer surface. Only the median-depth output depends on tau.
++SAMPLE_RANGE_EXTENT_SCALE = 0.05
++COMPILED_SAMPLE_RANGE = 0.4
++
++
++def _resolve_sample_range(viewpoint_camera, sample_range):
++    """None -> SAMPLE_RANGE_EXTENT_SCALE*scene_extent when that exceeds COMPILED_SAMPLE_RANGE, else 0.0."""
++    if sample_range is not None:
++        return float(sample_range)
++    ext = getattr(viewpoint_camera, "scene_extent", None)
++    if not ext:
++        return 0.0
++    scaled = SAMPLE_RANGE_EXTENT_SCALE * float(ext)
++    return scaled if scaled > COMPILED_SAMPLE_RANGE else 0.0
++
++
++def render_ours_stochastic(
++    viewpoint_camera,
++    pc : GaussianModel,
++    pipe,
++    bg_color : torch.Tensor,
++    kernel_size = 0.0,
++    scaling_modifier = 1.0,
++    require_coord : bool = False,
++    require_depth : bool = True,
++    sample_range : Optional[float] = None,
++    colors_precomp : Optional[torch.Tensor] = None,
++    tau : float = 0.5,
++    tau_map : Optional[torch.Tensor] = None,
++):
++    """Render the scene; `median_depth` carries the depth of the T_p(t)=tau isosurface.
++
++    Background tensor (bg_color) must be on GPU!
++    """
++
++    sample_range = _resolve_sample_range(viewpoint_camera, sample_range)
++
++    # Set up rasterization configuration
++    tanfovx = math.tan(viewpoint_camera.FoVx * 0.5)
++    tanfovy = math.tan(viewpoint_camera.FoVy * 0.5)
++    screenspace_points = torch.zeros_like(pc.get_xyz, dtype=pc.get_xyz.dtype, requires_grad=True, device="cuda") + 0
++    try:
++        screenspace_points.retain_grad()
++    except:
++        pass
++
++    active_sg_degree = 0
++
++    raster_settings = GaussianRasterizationSettings(
++        image_height=int(viewpoint_camera.image_height),
++        image_width=int(viewpoint_camera.image_width),
++        tanfovx=tanfovx,
++        tanfovy=tanfovy,
++        kernel_size = kernel_size,
++        bg=bg_color,
++        scale_modifier=scaling_modifier,
++        viewmatrix=viewpoint_camera.world_view_transform,
++        projmatrix=viewpoint_camera.full_proj_transform,
++        sh_degree=pc.active_sh_degree,
++        sg_degree=active_sg_degree,
++        campos=viewpoint_camera.camera_center,
++        prefiltered=False,
++        require_depth = require_depth,
++        debug=pipe.debug,
++        sample_range=sample_range,
++        tau=tau,
++        tau_map=tau_map,
++    )
++
++    rasterizer = GaussianRasterizer(raster_settings=raster_settings)
++
++    means3D = pc.get_xyz
++    means2D = screenspace_points
++
++    cov3D_precomp = None
++    if pc.use_unbounded_opacity:
++        scales = pc.get_scaling_with_3D_filter
++        opacity = pc.get_contribution(viewpoint_camera=viewpoint_camera)
++    else:
++        scales, opacity = pc.get_scaling_n_opacity_with_3D_filter
++    rotations = pc.get_rotation
++
++    shs = pc.get_features if colors_precomp is None else None
++
++    n_gaussians = pc._xyz.shape[0]
++    sg_axis = torch.zeros(n_gaussians, active_sg_degree, 3, device=pc._xyz.device)
++    sg_sharpness = torch.zeros(n_gaussians, active_sg_degree, device=pc._xyz.device)
++    sg_color = torch.zeros(n_gaussians, active_sg_degree, 3, device=pc._xyz.device)
++
++    rendered_image, radii, rendered_median_depth, rendered_alpha, rendered_normal = rasterizer(
++        means3D = means3D,
++        means2D = means2D,
++        shs = shs,
++        sg_axis = sg_axis,
++        sg_sharpness = sg_sharpness,
++        sg_color = sg_color,
++        colors_precomp = colors_precomp,
++        opacities = opacity,
++        scales = scales,
++        rotations = rotations,
++        cov3D_precomp = cov3D_precomp,
++    )
++
++    return {"render": rendered_image,
++            "mask": None,
++            "expected_coord": None,
++            "median_coord": None,
++            "expected_depth": rendered_median_depth,
++            "median_depth": rendered_median_depth,
++            "viewspace_points": means2D,
++            "visibility_filter" : radii > 0,
++            "radii": radii,
++            "normal":rendered_normal,
++            }
++
++
++def accumulate_surface_score(
++    viewpoint_camera,
++    pc: GaussianModel,
++    pipe,
++    bg_color: torch.Tensor,
++    kernel_size=0.0,
++    scaling_modifier=1.0,
++    tau: float = 0.5,
++    return_peak: bool = False,
++):
++    """Per-Gaussian prune score(s) for this view (forward-only, no autograd) at the T_p=tau crossing.
++    Default returns `score` = sum_pixels Gt_i*Tprev_i (footprint-weighted; deep interior -> ~0 = prune,
++    surface -> high = keep). With return_peak=True returns (score, peak) where peak = max_pixels
++    Gt_i*Tprev_i (footprint-invariant peak-ray occlusion, in [0,1]). bg_color must be on GPU."""
++    sample_range = _resolve_sample_range(viewpoint_camera, None)
++
++    tanfovx = math.tan(viewpoint_camera.FoVx * 0.5)
++    tanfovy = math.tan(viewpoint_camera.FoVy * 0.5)
++
++    active_sg_degree = 0
++
++    raster_settings = GaussianRasterizationSettings(
++        image_height=int(viewpoint_camera.image_height),
++        image_width=int(viewpoint_camera.image_width),
++        tanfovx=tanfovx,
++        tanfovy=tanfovy,
++        kernel_size=kernel_size,
++        bg=bg_color,
++        scale_modifier=scaling_modifier,
++        viewmatrix=viewpoint_camera.world_view_transform,
++        projmatrix=viewpoint_camera.full_proj_transform,
++        sh_degree=pc.active_sh_degree,
++        sg_degree=active_sg_degree,
++        campos=viewpoint_camera.camera_center,
++        prefiltered=False,
++        require_depth=True,
++        debug=pipe.debug,
++        sample_range=sample_range,
++        tau=tau,
++    )
++
++    rasterizer = GaussianRasterizer(raster_settings=raster_settings)
++
++    means3D = pc.get_xyz
++
++    # Same opacity/scales selection as render_ours_stochastic; `opacity` is the RAW per-Gaussian opacity.
++    if pc.use_unbounded_opacity:
++        scales = pc.get_scaling_with_3D_filter
++        opacity = pc.get_contribution(viewpoint_camera=viewpoint_camera)
++    else:
++        scales, opacity = pc.get_scaling_n_opacity_with_3D_filter
++    rotations = pc.get_rotation
++
++    score, peak = rasterizer.accumulate_score(
++        means3D=means3D,
++        opacities=opacity,
++        scales=scales,
++        rotations=rotations,
++        cov3D_precomp=None,
++    )
++    return (score, peak) if return_peak else score
+diff --git a/gaussian_wrapping/gaussian_renderer/radegs.py b/gaussian_wrapping/gaussian_renderer/radegs.py
+index 2e9945e..6ed14dc 100644
+--- a/gaussian_wrapping/gaussian_renderer/radegs.py
++++ b/gaussian_wrapping/gaussian_renderer/radegs.py
+@@ -12,7 +12,7 @@
+ from typing import Optional
+ import torch
+ import math
+-from diff_gaussian_rasterization import GaussianRasterizationSettings, GaussianRasterizer
++from diff_gaussian_rasterization_radegs import GaussianRasterizationSettings, GaussianRasterizer
+ from scene.gaussian_model import GaussianModel
+ from utils.sh_utils import eval_sh
+ 
+diff --git a/gaussian_wrapping/lpipsPyTorch/__init__.py b/gaussian_wrapping/lpipsPyTorch/__init__.py
+index 4dbd1cc..14a8484 100644
+--- a/gaussian_wrapping/lpipsPyTorch/__init__.py
++++ b/gaussian_wrapping/lpipsPyTorch/__init__.py
+@@ -2,25 +2,6 @@ import torch
+ 
+ from .modules.lpips import LPIPS
+ 
+-
+-# def lpips(x: torch.Tensor,
+-#           y: torch.Tensor,
+-#           net_type: str = 'alex',
+-#           version: str = '0.1'):
+-#     r"""Function that measures
+-#     Learned Perceptual Image Patch Similarity (LPIPS).
+-
+-#     Arguments:
+-#         x, y (torch.Tensor): the input tensors to compare.
+-#         net_type (str): the network type to compare the features: 
+-#                         'alex' | 'squeeze' | 'vgg'. Default: 'alex'.
+-#         version (str): the version of LPIPS. Default: 0.1.
+-#     """
+-#     device = x.device
+-#     criterion = LPIPS(net_type, version).to(device)
+-#     return criterion(x, y)
+-
+-
+ criterion = None
+ 
+ def lpips(x: torch.Tensor,
+diff --git a/gaussian_wrapping/regularization/mesh_in_the_loop.py b/gaussian_wrapping/regularization/mesh_in_the_loop.py
+index b3e44ab..e80c53f 100644
+--- a/gaussian_wrapping/regularization/mesh_in_the_loop.py
++++ b/gaussian_wrapping/regularization/mesh_in_the_loop.py
+@@ -8,6 +8,7 @@ from gaussian_renderer.sof import (
+     default_splat_args,
+     evaluate_vacancy_sof,
+ )
++from gaussian_renderer.ours import integrate_ours
+ from regularization.sdf.depth_fusion import evaluate_mesh_colors_all_vertices
+ from extraction.mesh import extract_mesh
+ from utils.camera_utils import get_cameras_spatial_extent
+@@ -79,6 +80,42 @@ def compute_occupancy_sof(
+     )
+ 
+ 
++@torch.no_grad()
++def compute_occupancy_ours(
++    points: torch.Tensor,
++    cameras: List[Camera],
++    gaussians: GaussianModel,
++    pipeline: PipelineParams,
++    background: torch.Tensor,
++    kernel_size: float,
++    frustum_near: Optional[float]=None,
++    frustum_far: Optional[float]=None,
++    chunk_size: int=20_000_000,
++):
++    # Continuous "ours"/GOF occupancy = min-over-views of the integrated alpha (occupancy = 1 - transmittance),
++    # matching the `--sdf_mode ours` extraction reduction (pivot_based_mesh_extraction.py:241-250).
++    # `background` / `frustum_*` are accepted for signature parity with compute_occupancy_sof and are unused here
++    # (integrate_ours culls via the camera projection and returns the frustum `inside` mask).
++    points = points.view(-1, 3)
++    occupancy_chunks = []
++    for point_chunk in torch.chunk(points, points.shape[0] // chunk_size + 1):
++        weight = torch.ones(point_chunk.shape[0], dtype=torch.float32, device=point_chunk.device)
++        any_valid = torch.zeros(point_chunk.shape[0], dtype=torch.bool, device=point_chunk.device)
++        for view in cameras:
++            ret = integrate_ours(point_chunk, view, gaussians, pipeline, kernel_size)
++            inside = ret["inside"]
++            any_valid = torch.logical_or(any_valid, inside)
++            weight = torch.where(
++                inside,
++                torch.min(ret["alpha_integrated"], weight),
++                weight,
++            )
++        # Points seen by no view are vacant (empty).
++        weight[torch.logical_not(any_valid)] = 0.
++        occupancy_chunks.append(weight)
++    return torch.cat(occupancy_chunks).view(-1)
++
++
+ @torch.no_grad()
+ def initialize_pivots_colors(
+     cameras: List[Camera],
+diff --git a/gaussian_wrapping/regularization/regularizer/depth_order.py b/gaussian_wrapping/regularization/regularizer/depth_order.py
+index feeda52..61a922a 100644
+--- a/gaussian_wrapping/regularization/regularizer/depth_order.py
++++ b/gaussian_wrapping/regularization/regularizer/depth_order.py
+@@ -1,10 +1,7 @@
+ import torch
+ import gc
+ from tqdm import tqdm
+-# from utils.graphics_utils import depth_double_to_normal
+ from regularization.depth.depth_order import compute_depth_order_loss
+-# from scene import Scene, GaussianModel
+-# from scene.cameras import Camera
+ 
+ 
+ def initialize_depth_order_supervision(
+@@ -39,6 +36,7 @@ def initialize_depth_order_supervision(
+     )
+     dav2.eval()
+     depth_priors = []
++    data_device = viewpoint_stack[0].original_image.device
+     with torch.no_grad():
+         for i_image in tqdm(range(len(viewpoint_stack)), desc="Building depth priors"):
+             gt_image = viewpoint_stack[i_image].original_image.permute(1, 2, 0) # H, W, C
+@@ -48,7 +46,9 @@ def initialize_depth_order_supervision(
+                 / (supervision_disparity.max() - supervision_disparity.min())
+             )
+             supervision_depth = 1. / (0.1 + 0.9 * supervision_disparity)
+-            depth_priors.append(supervision_depth.squeeze().unsqueeze(0).to('cpu'))  # (1, H, W)
++            depth_priors.append(
++                supervision_depth.squeeze().unsqueeze(0).to(data_device)
++            )  # (1, H, W)
+ 
+     del dav2
+     gc.collect()
+@@ -124,21 +124,3 @@ def compute_depth_order_regularization(
+     )
+ 
+     return depth_prior_loss, rendered_depth, supervision_depth, lambda_depth_order
+-
+-
+-# def get_depth_order_normals_for_logging(viewpoint_cam, supervision_depth):
+-#     """Computes normals from supervision depth for logging purposes."""
+-#     if supervision_depth.sum() == 0: # Handle case where lambda_depth_order is 0
+-#          return torch.zeros((3, viewpoint_cam.image_height, viewpoint_cam.image_width), device=supervision_depth.device)
+-#     # Ensure supervision_depth is on the correct device and has channel dim
+-#     supervision_depth_dev = supervision_depth.to(viewpoint_cam.R.device)
+-#     if supervision_depth_dev.dim() == 2:
+-#         supervision_depth_dev = supervision_depth_dev.unsqueeze(0)
+-
+-#     # depth_double_to_normal expects (1, H, W)
+-#     supervision_normal = depth_double_to_normal(
+-#         viewpoint_cam,
+-#         supervision_depth_dev,
+-#         supervision_depth_dev # Use same depth for expected and median
+-#     )[0] # Get the first normal map (expected == median)
+-#     return supervision_normal
+\ No newline at end of file
+diff --git a/gaussian_wrapping/regularization/regularizer/isosurface_consistency.py b/gaussian_wrapping/regularization/regularizer/isosurface_consistency.py
+new file mode 100644
+index 0000000..f692233
+--- /dev/null
++++ b/gaussian_wrapping/regularization/regularizer/isosurface_consistency.py
+@@ -0,0 +1,79 @@
++"""Isosurface-consistency loss: penalise the depth gap |T^-1(tau1)-T^-1(tau2)| between two
++transmittance isosurfaces (ours_stochastic) to sharpen the stochastic shell. Each pixel draws its
++own tau1<tau2 ~ U[tau_lo,tau_hi], so a step is a Monte-Carlo estimate over cameras and tau pairs.
++Differentiable in the Gaussians via ours_stochastic's tau-independent backward.
++"""
++import torch
++
++from gaussian_renderer.ours_stochastic import render_ours_stochastic
++
++
++def _sample_pixel_tau_pair(camera, device, tau_lo, tau_hi, min_gap, generator=None):
++    """Per-pixel (tau1<tau2) maps: two iid U[tau_lo,tau_hi] sorted, kept min_gap apart."""
++    H, W = int(camera.image_height), int(camera.image_width)
++    u = tau_lo + (tau_hi - tau_lo) * torch.rand(2, H, W, device=device, generator=generator)
++    tau1 = torch.minimum(u[0], u[1])
++    tau2 = torch.maximum(u[0], u[1])
++    tau2 = torch.where(tau2 - tau1 < min_gap, torch.clamp(tau1 + min_gap, max=tau_hi), tau2)
++    return tau1.contiguous(), tau2.contiguous()
++
++
++def _view_ray_cos_factor(camera, normal, cos_min):
++    """Dynamic Shells' `normal_thickness_factor` (rendering/projection.py) in GW's camera convention.
++
++    `normal` (3, H, W) view-space normals (GW's rendered normals, camera-facing); rays through the pixel centres
++    from (Cx, Cy, Fx, Fy) in GW's convention. A camera-z gap times `factor = |<r, n>| / r_z` is the slab thickness along the normal;
++    pixels with `|<r, n>| < cos_min` are rejected. Returns (factor, accepted), both (H, W), detached.
++    """
++    H, W = int(camera.image_height), int(camera.image_width)
++    dev = normal.device
++    # GW's pixel convention (depth_to_normal_with_mask; default Cx = (W-1)/2): pixel centres at integer indices.
++    x = (torch.arange(W, device=dev, dtype=torch.float32) - camera.Cx) / camera.Fx
++    y = (torch.arange(H, device=dev, dtype=torch.float32) - camera.Cy) / camera.Fy
++    r = torch.stack([x[None, :].expand(H, W), y[:, None].expand(H, W), torch.ones(H, W, device=dev)], dim=0)
++    r = torch.nn.functional.normalize(r, dim=0)
++    n = torch.nn.functional.normalize(normal.detach(), dim=0, eps=1e-8)
++    cos_theta = (r * n).sum(dim=0).abs()
++    factor = cos_theta / r[2].clamp_min(1e-6)
++    accepted = (cos_theta >= float(cos_min)) & (normal.detach().norm(dim=0) > 1e-6)
++    return factor, accepted
++
++
++def compute_isosurface_consistency_loss(camera, gaussians, pipe, bg, kernel_size,
++                                        tau_lo=0.0, tau_hi=1.0, min_gap=1e-3, log_compress=False,
++                                        normal_correct=False, cos_min=0.0):
++    """L = mean over valid pixels of |T^-1(tau1) - T^-1(tau2)|.
++
++    valid = both crossings exist (depth>0, finite); background is excluded. `log_compress` applies
++    log(1+.) so far/background gaps can't dominate on unbounded scenes. `normal_correct` (Dynamic Shells'
++    form) multiplies the gap by the detached slab factor |<r,n>|/r_z of the near crossing's normal and drops
++    pixels with |<r,n>| < cos_min. Returns the graph-attached loss + detached diagnostics (raw depth units).
++    """
++    tau1_map, tau2_map = _sample_pixel_tau_pair(camera, gaussians.get_xyz.device,
++                                                tau_lo, tau_hi, min_gap)
++    d1 = render_ours_stochastic(camera, gaussians, pipe, bg,
++                                kernel_size=kernel_size, tau_map=tau1_map)["median_depth"]  # far
++    near_pkg = render_ours_stochastic(camera, gaussians, pipe, bg,
++                                      kernel_size=kernel_size, tau_map=tau2_map)
++    d2 = near_pkg["median_depth"]  # near
++    valid = (d1 > 0) & (d2 > 0) & torch.isfinite(d1) & torch.isfinite(d2)
++
++    raw_gap = (d1 - d2).abs()
++    if normal_correct:
++        factor, accepted = _view_ray_cos_factor(camera, near_pkg["normal"], cos_min)
++        raw_gap = raw_gap * factor[None]
++        valid = valid & accepted[None]
++    gap = torch.log1p(raw_gap) if log_compress else raw_gap
++
++    if bool(valid.any()):
++        loss = gap[valid].mean()
++        median_gap = raw_gap[valid].median().detach()
++    else:
++        loss = (d1 * 0.0).sum()  # no valid pixels -> zero loss, graph preserved
++        median_gap = torch.zeros((), device=d1.device)
++
++    return {
++        "isosurface_consistency_loss": loss,
++        "valid_frac": valid.float().mean().detach(),
++        "median_gap": median_gap,
++    }
+diff --git a/gaussian_wrapping/regularization/regularizer/mesh_in_the_loop.py b/gaussian_wrapping/regularization/regularizer/mesh_in_the_loop.py
+index 16e83bd..a63e98b 100644
+--- a/gaussian_wrapping/regularization/regularizer/mesh_in_the_loop.py
++++ b/gaussian_wrapping/regularization/regularizer/mesh_in_the_loop.py
+@@ -15,6 +15,7 @@ from extraction.pivots import get_intersecting_pivots_from_normals
+ from extraction.mesh import extract_mesh
+ from regularization.mesh_in_the_loop import (
+     compute_occupancy_sof,
++    compute_occupancy_ours,
+     convert_occupancy_to_sdf,
+     convert_sdf_to_occupancy,
+ )
+@@ -22,6 +23,12 @@ from utils.geometry_utils import (
+     depth_to_normal, 
+     depth_to_normal_with_mask,
+     is_in_view_frustum,
++    transform_points_world_to_view,
++)
++from regularization.regularizer.static_shell_terms import (
++    laplacian_smoothing,
++    orient_tets,
++    tet_shape_loss,
+ )
+ 
+ 
+@@ -72,11 +79,22 @@ def compute_mesh_in_the_loop_regularization(
+     milo_config: Dict[str, Any],
+     milo_state: Dict[str, Any],
+     args,
++    pivots_override: torch.Tensor = None,
++    pivot_scales_override: torch.Tensor = None,
++    detach_target: bool = False,
++    skip_occupied_centers: bool = False,
++    canonical_normals: torch.Tensor = None,
++    rotation_0: torch.Tensor = None,
++    std_factor: float = 3.0,
+ ) -> Dict[str, Any]:
+-    
++
+     n_gaussians = gaussians._xyz.shape[0]
+     n_pivots_per_gaussian = gaussians.n_pivots_per_gaussian
+-    
++
++    # Set by the dynamic entrypoint after t0: freeze the canonical
++    # tessellation / base occupancy so the cached T0 is never scrambled across frames.
++    freeze_topology = milo_state.get("freeze_topology", False)
++
+     # Check if first iteration
+     first_iteration = not milo_state["has_started"]
+     milo_state["has_started"] = True
+@@ -92,7 +110,7 @@ def compute_mesh_in_the_loop_regularization(
+     
+     # Reset Base occupancy logic
+     reset_base_occupancy = False
+-    if (
++    if not freeze_topology and (
+         first_iteration
+         or reset_milo
+         or (
+@@ -102,12 +120,13 @@ def compute_mesh_in_the_loop_regularization(
+         )
+     ):
+         reset_base_occupancy = True
+-    
++
+     # Reset Delaunay logic
+     reset_delaunay = False
+-    if (
++    if not freeze_topology and (
+         first_iteration
+         or reset_milo
++        or milo_state["delaunay_tets"] is None  # e.g. right after a resume from checkpoint
+         or (
+             iteration_since_milo % milo_config["reset_delaunay_every"] == 0
+             and iteration <= milo_config["end_reset_delaunay_iter"]
+@@ -117,20 +136,34 @@ def compute_mesh_in_the_loop_regularization(
+         milo_state["delaunay_tets"] = None
+     
+     # Compute pivots from normals
+-    pivots, pivot_scales = get_intersecting_pivots_from_normals(
+-        n_pivots=gaussians.n_pivots_per_gaussian,
+-        gaussians=gaussians,
+-        normals=None,
+-        std_factor=3.0,
+-        use_smallest_axis_as_normal=milo_config["use_smallest_axis_as_normal"],
+-        sdf_function=None,
+-    )  # (N_gaussians, n_pivots_per_gaussian, 3), (N_gaussians, n_pivots_per_gaussian, 1)
++    if pivots_override is not None:
++        # Replay branch: pose-deformed pivots at a past frame (detached),
++        # reusing the cached canonical T0. Only the live shared SDF carries gradient.
++        assert milo_state["delaunay_tets"] is not None
++        pivots = pivots_override
++        pivot_scales = pivot_scales_override
++    else:
++        pivots, pivot_scales = get_intersecting_pivots_from_normals(
++            n_pivots=gaussians.n_pivots_per_gaussian,
++            gaussians=gaussians,
++            normals=None,
++            std_factor=std_factor,
++            use_smallest_axis_as_normal=milo_config["use_smallest_axis_as_normal"],
++            sdf_function=None,
++            # None on the static path; when set, the frontier
++            # uses the relative-rotation-carried t0 learnable normal.
++            canonical_normals=canonical_normals,
++            rotation_0=rotation_0,
++        )  # (N_gaussians, n_pivots_per_gaussian, 3), (N_gaussians, n_pivots_per_gaussian, 1)
+     
+     # Get or update Delaunay triangulation
+     if reset_delaunay:
+         print(f"[INFO] Resetting Delaunay triangulation at iteration {iteration}")
+         with torch.no_grad():
+             delaunay_tets = return_delaunay_tets(pivots.detach().view(-1, 3), method=milo_config["delaunay_method"])  # (N_tets, 4)
++            # Wind every tet positive on the pivots it was built from (Dynamic Shells' `orient`), so
++            # the tet-shape term reads det S < 0 as "turned over". Marching is winding-independent.
++            delaunay_tets = orient_tets(pivots.detach().view(-1, 3), delaunay_tets)
+         milo_state["delaunay_tets"] = delaunay_tets
+     else:
+         delaunay_tets = milo_state["delaunay_tets"]
+@@ -142,10 +175,16 @@ def compute_mesh_in_the_loop_regularization(
+         with torch.no_grad():
+             current_occupancy = gaussians.get_occupancy  # (N_gaussians, n_pivots_per_gaussian)
+         
+-        # Compute new base occupancy
+-        new_base_occupancy = compute_occupancy_sof(
++        # Compute new base occupancy. Default "sof_vacancy" -> current behavior (soft SOF lower-bound
++        # vacancy); "ours_integrate" -> min-over-views GOF/RaDe-GS integrated-alpha occupancy.
++        # getattr default keeps this robust when args (e.g. the dynamic entrypoint's) omits the flag.
++        milo_sdf_init = getattr(args, "milo_sdf_init", "sof_vacancy")
++        occupancy_init_fn = (
++            compute_occupancy_ours if milo_sdf_init == "ours_integrate" else compute_occupancy_sof
++        )
++        new_base_occupancy = occupancy_init_fn(
+             points=pivots.view(-1, 3),  # (N_pivots, 3)
+-            cameras=train_cameras, 
++            cameras=train_cameras,
+             gaussians=gaussians,
+             pipeline=pipe,
+             background=background,
+@@ -198,32 +237,58 @@ def compute_mesh_in_the_loop_regularization(
+         mtet_on_cpu=False,
+     )
+     
+-    # Filter out faces not in view frustum
++    # Dynamic Shells static mesh terms, on the FULL marched surface / every tet (before frustum culling)
++    laplacian_weight = float(milo_config.get("laplacian_weight", 0.0))
++    shape_weight = float(milo_config.get("shape_weight", 0.0))
++    if laplacian_weight > 0.0:
++        # Lengths in units of the scene extent, as GW's mesh depth loss (log(1 + |dz| / spatial_lr_scale)),
++        # so one weight means the same on every scene; Dynamic Shells' Panoptic fit uses 0.1 in metres
++        # with a scene radius (= 3DGS cameras_extent) of 3.34 m, i.e. 0.33 in these units.
++        laplacian_loss = laplacian_weight * laplacian_smoothing(mesh.verts, mesh.faces) / gaussians.spatial_lr_scale
++    else:
++        laplacian_loss = torch.zeros(size=(), device=gaussians._xyz.device)
++    if shape_weight > 0.0:
++        tet_shape = tet_shape_loss(pivots.view(-1, 3), delaunay_tets)
++        shape_loss = shape_weight * tet_shape
++    else:
++        shape_loss = torch.zeros(size=(), device=gaussians._xyz.device)
++
++    # Filter faces per view without changing mesh topology.
+     with torch.no_grad():
+         faces_mask = is_in_view_frustum(mesh.verts, viewpoint_cam)[mesh.faces].any(axis=1)
++        near_z = milo_config.get("mesh_near_z_extent_fraction")
++        if near_z:
++            view_z = transform_points_world_to_view(mesh.verts[None], [viewpoint_cam])[0, :, 2]
++            faces_mask &= (view_z[mesh.faces] > near_z * gaussians.spatial_lr_scale).all(axis=1)
+     mesh = Meshes(verts=mesh.verts, faces=mesh.faces[faces_mask])
+-    
+-    # Render mesh
+-    mesh_render_pkg = milo_state["mesh_renderer"](
+-        mesh=mesh, 
+-        # cameras=train_cameras, 
+-        # cam_idx=i_img,
+-        cameras=[viewpoint_cam],
+-        cam_idx=0,
+-        return_depth=True,
+-        return_normals=True,
+-        use_antialiasing=True,
+-        return_pix_to_face=False,
+-        check_errors=True,
+-    )
+-    mesh_depth = mesh_render_pkg['depth'][0].permute(2, 0, 1)  # (1, H, W)
+-    mesh_normal_view = mesh_render_pkg['normals'][0] @ viewpoint_cam.world_view_transform[:3,:3]  # (H, W, 3)
+-    mesh_normal_view = mesh_normal_view.permute(2, 0, 1)  # (3, H, W)
+-    rasterization_mask = mesh_depth[0] > 0.  # (H, W)
+-    if milo_config["use_pivots_colors"]:
+-        mesh_rgb = mesh_render_pkg['rgb'][0].permute(2, 0, 1)  # (3, H, W)
++
++    if mesh.faces.numel():
++        # Render mesh
++        mesh_render_pkg = milo_state["mesh_renderer"](
++            mesh=mesh,
++            # cameras=train_cameras,
++            # cam_idx=i_img,
++            cameras=[viewpoint_cam],
++            cam_idx=0,
++            return_depth=True,
++            return_normals=True,
++            use_antialiasing=True,
++            return_pix_to_face=False,
++            check_errors=True,
++        )
++        mesh_depth = mesh_render_pkg['depth'][0].permute(2, 0, 1)  # (1, H, W)
++        mesh_normal_view = mesh_render_pkg['normals'][0] @ viewpoint_cam.world_view_transform[:3,:3]  # (H, W, 3)
++        mesh_normal_view = mesh_normal_view.permute(2, 0, 1)  # (3, H, W)
++        if milo_config["use_pivots_colors"]:
++            mesh_rgb = mesh_render_pkg['rgb'][0].permute(2, 0, 1)  # (3, H, W)
++        else:
++            mesh_rgb = torch.zeros_like(mesh_normal_view)  # (3, H, W)
+     else:
+-        mesh_rgb = torch.zeros_like(mesh_normal_view)  # (3, H, W)
++        shape = viewpoint_cam.image_height, viewpoint_cam.image_width
++        zero = mesh.verts.sum() * 0.
++        mesh_depth = zero.expand(1, *shape)
++        mesh_normal_view = mesh_rgb = zero.expand(3, *shape)
++    rasterization_mask = mesh_depth[0] > 0.  # (H, W)
+         
+     # RGB loss
+     if milo_config["use_rgb_loss"]:
+@@ -236,6 +301,8 @@ def compute_mesh_in_the_loop_regularization(
+             (1. - milo_config["depth_ratio"]) * render_pkg["expected_depth"]  # (1, H, W)
+             + milo_config["depth_ratio"] * render_pkg["median_depth"]  # (1, H, W)
+         )  # (1, H, W)
++        if detach_target:
++            gaussians_depth = gaussians_depth.detach()
+         mesh_depth_loss = torch.log(1. + (mesh_depth - gaussians_depth).abs() / gaussians.spatial_lr_scale)  # (H, W)
+         mesh_depth_loss = milo_config["depth_weight"] * (mesh_depth_loss * rasterization_mask).mean()
+     else:
+@@ -267,6 +334,8 @@ def compute_mesh_in_the_loop_regularization(
+         else:
+             # Use rendered normals directly (already in view space)
+             gaussians_normal_view = render_pkg["normal"]  # (3, H, W)
++        if detach_target:
++            gaussians_normal_view = gaussians_normal_view.detach()
+         normal_dot_product = (mesh_normal_view * gaussians_normal_view).sum(dim=0)  # (H, W)
+         mesh_normal_loss = 1. - normal_dot_product.abs()  # (H, W)
+         if args.mask_depth_normal:
+@@ -280,7 +349,7 @@ def compute_mesh_in_the_loop_regularization(
+         mesh_normal_loss = torch.zeros(size=(), device=gaussians._xyz.device)
+         
+     # Loss to enforce Gaussian centers to be inside the mesh
+-    if milo_config["enforce_occupied_centers"]:
++    if milo_config["enforce_occupied_centers"] and not skip_occupied_centers:
+         assert pivots_occupancy.shape == (n_gaussians, n_pivots_per_gaussian)
+         centers_occupancy = pivots_occupancy[:, -1]  # (N_gaussians,)
+         occupied_centers_loss = milo_config["occupied_centers_weight"] * (
+@@ -294,12 +363,21 @@ def compute_mesh_in_the_loop_regularization(
+         mesh_depth_loss
+         + mesh_normal_loss
+         + occupied_centers_loss
++        + laplacian_loss
++        + shape_loss
+     )
+     
+     return {
+         "milo_loss": total_loss,
+         "mesh_depth_loss": mesh_depth_loss.detach(),
+         "mesh_normal_loss": mesh_normal_loss.detach(),
++        "laplacian_loss": laplacian_loss.detach(),
++        "shape_loss": shape_loss.detach(),
++        # graph-attached weighted terms (gradient probe; train.py uses milo_loss only)
++        "terms_attached": {"mesh_depth": mesh_depth_loss, "mesh_normal": mesh_normal_loss,
++                           "laplacian": laplacian_loss, "shape": shape_loss},
++        "n_verts": int(mesh.verts.shape[0]),
++        "n_tets": int(delaunay_tets.shape[0]),
+         "occupied_centers_loss": occupied_centers_loss.detach(),
+         "mesh_rgb": mesh_rgb.detach(),  # (3, H, W)
+         "mesh_depth": mesh_depth.detach(),  # (1, H, W)
+diff --git a/gaussian_wrapping/regularization/regularizer/static_shell_terms.py b/gaussian_wrapping/regularization/regularizer/static_shell_terms.py
+new file mode 100644
+index 0000000..6dfcf67
+--- /dev/null
++++ b/gaussian_wrapping/regularization/regularizer/static_shell_terms.py
+@@ -0,0 +1,142 @@
++"""Dynamic Shells' static mesh terms, ported to Gaussian Wrapping's mesh-in-the-loop (MILo) regularizer.
++
++Both act on what `compute_mesh_in_the_loop_regularization` already builds every step: the Delaunay
++tetrahedralization of the pivots and the surface marched through it. They are verbatim ports of the
++Dynamic Shells code (`dynamic_shells/losses/mesh/{laplacian,jacobian}.py`
++and `dynamic_shells/milo/tets.py`), so the weights carry over:
++
++- `laplacian_smoothing(verts, faces)`: `mean_i ||L v_i||` with the uniform `L = D^-1 A - I` over the
++  unique undirected edges of the marched surface (unsquared, every vertex). Dynamic Shells' `L_lap`.
++- `tet_shape_loss(pivots, tets)`: mean over EVERY tet (no sampling) of the conformal AMIPS energy
++  `tr(S^T S) / h(det S)^(2/3) - 3` of the tet scaled to unit RMS edge, with Escobar et al.'s soft
++  determinant `h`. Dynamic Shells' reference `E_shape` (`mesh.canonical`), which for a static scene
++  is the only configuration there is.
++
++`orient_tets` winds every tet positive on the points it was built from (the Delaunay backends do not
++fix a winding); without it `det S < 0` would not mean "turned over".
++"""
++
++import math
++
++import torch
++from torch import Tensor
++from torch.utils.checkpoint import checkpoint
++
++# ----------------------------------------------------------------------------------------------
++# Laplacian (dynamic_shells/losses/mesh/laplacian.py)
++# ----------------------------------------------------------------------------------------------
++
++
++def unique_undirected_edges(faces: Tensor, num_verts: int) -> Tensor:
++    """(E, 2) long, sorted per row and unique, self-edges dropped: pytorch3d's `edges_packed`."""
++    e = torch.cat([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]], dim=0)
++    lo = torch.minimum(e[:, 0], e[:, 1])
++    hi = torch.maximum(e[:, 0], e[:, 1])
++    keep = lo != hi
++    lo, hi = lo[keep], hi[keep]
++    key = torch.unique(lo * int(num_verts) + hi)
++    return torch.stack([key // int(num_verts), key % int(num_verts)], dim=1)
++
++
++def laplacian_offsets(verts: Tensor, faces: Tensor) -> Tensor:
++    """(V, 3) `L v`: mean of neighbours minus self."""
++    v = verts.shape[0]
++    edges = unique_undirected_edges(faces, v)
++    e0, e1 = edges[:, 0], edges[:, 1]
++    deg = torch.zeros(v, device=verts.device, dtype=verts.dtype)
++    ones = torch.ones(e0.shape[0], device=verts.device, dtype=verts.dtype)
++    deg.index_add_(0, e0, ones)
++    deg.index_add_(0, e1, ones)
++    nbr = torch.zeros_like(verts)
++    nbr.index_add_(0, e0, verts[e1])
++    nbr.index_add_(0, e1, verts[e0])
++    # pytorch3d: an isolated vertex gets a zero row of D^-1 A, so `L v_i = -v_i`.
++    inv = torch.where(deg > 0, 1.0 / deg.clamp(min=1.0), torch.zeros_like(deg))
++    return nbr * inv[:, None] - verts
++
++
++def laplacian_smoothing(verts: Tensor, faces: Tensor) -> Tensor:
++    """`mean_i ||L v_i||` (L2 norm, not squared); an attached zero with no faces."""
++    if faces.numel() == 0:
++        return verts.sum() * 0.0
++    return laplacian_offsets(verts, faces.long()).norm(dim=1).mean()
++
++
++# ----------------------------------------------------------------------------------------------
++# Tet shape (dynamic_shells/losses/mesh/jacobian.py, dynamic_shells/milo/tets.py)
++# ----------------------------------------------------------------------------------------------
++
++#: `soft_det`'s `h(0)`.
++DELTA = 0.05
++#: The unit regular tet's edge matrix `W`, inverted.
++W_INV = torch.linalg.inv(torch.tensor([[1.0, 0.5, 0.5],
++                                       [0.0, math.sqrt(3.0) / 2.0, math.sqrt(3.0) / 6.0],
++                                       [0.0, 0.0, math.sqrt(2.0 / 3.0)]], dtype=torch.float64))
++#: The six edges of a tet as corner pairs.
++BASE_TET_EDGES = torch.tensor([[0, 1], [0, 2], [0, 3], [1, 2], [1, 3], [2, 3]], dtype=torch.long)
++
++
++def soft_det(s: Tensor) -> Tensor:
++    """`h(s) = (s + sqrt(s^2 + 4 DELTA^2)) / 2`, each branch finite (see dynamic_shells/losses/mesh/jacobian.py)."""
++    pos, r = s >= 0, torch.hypot(s, torch.full_like(s, 2.0 * DELTA))
++    return torch.where(pos, 0.5 * (s + r), 2.0 * DELTA * DELTA / (r + torch.where(pos, s, -s)))
++
++
++def edge_matrix(v: Tensor) -> Tensor:
++    """(..., 4, 3) corners -> (..., 3, 3), the edges off corner 0 as columns."""
++    return (v[..., 1:, :] - v[..., :1, :]).transpose(-1, -2)
++
++
++def det3(m: Tensor) -> Tensor:
++    """(..., 3, 3) -> (...), closed form."""
++    return (m[..., 0, :] * torch.linalg.cross(m[..., 1, :], m[..., 2, :], dim=-1)).sum(-1)
++
++
++def mean_sq_edge(v: Tensor) -> Tensor:
++    """(..., 4, 3) corners -> (...) the mean of the six squared edge lengths."""
++    ends = BASE_TET_EDGES.to(v.device)
++    return (v[..., ends[:, 0], :] - v[..., ends[:, 1], :]).pow(2).sum(-1).mean(-1)
++
++
++def shape(v: Tensor) -> Tensor:
++    """(..., 4, 3) corners -> (...): `tr(S^T S) / h(det S)^(2/3) - 3` at unit RMS edge."""
++    l2 = mean_sq_edge(v)
++    d = edge_matrix(v) / l2.clamp_min(1e-24).sqrt()[..., None, None]
++    S = d @ W_INV.to(v)
++    e = (S * S).sum((-1, -2)) / soft_det(det3(S)).pow(2.0 / 3.0) - 3.0
++    return torch.where(l2 > 1e-24, e, 3.0 * DELTA ** (-2.0 / 3.0) - 3.0)
++
++
++def signed_volumes(points: Tensor, tets: Tensor) -> Tensor:
++    v = points[tets]  # (T, 4, 3)
++    return det3(edge_matrix(v).transpose(-1, -2)) / 6.0
++
++
++@torch.no_grad()
++def orient_tets(points: Tensor, tets: Tensor) -> Tensor:
++    """(T, 4) `tets` with corners 2 and 3 swapped wherever the signed volume over `points` is negative."""
++    neg = signed_volumes(points.detach(), tets) < 0
++    return torch.where(neg[:, None], tets[:, [0, 1, 3, 2]], tets)
++
++
++def _shape_sum(points: Tensor, tets: Tensor) -> Tensor:
++    return shape(points[tets]).sum()
++
++
++def tet_shape_loss(points: Tensor, tets: Tensor, chunk: int = 4_000_000) -> Tensor:
++    """Mean AMIPS shape energy over EVERY tet of `tets` on the (P, 3) `points`.
++
++    Chunked with activation checkpointing so ~10^8 tets fit in memory; the value and gradient are
++    those of the plain mean.
++    """
++    n = tets.shape[0]
++    if n == 0:
++        return points.sum() * 0.0
++    total = points.new_zeros(())
++    for start in range(0, n, chunk):
++        part = tets[start:start + chunk]
++        if points.requires_grad:
++            total = total + checkpoint(_shape_sum, points, part, use_reentrant=False)
++        else:
++            total = total + _shape_sum(points, part)
++    return total / n
+diff --git a/gaussian_wrapping/regularization/regularizer/transmittance_prune.py b/gaussian_wrapping/regularization/regularizer/transmittance_prune.py
+new file mode 100644
+index 0000000..ab67102
+--- /dev/null
++++ b/gaussian_wrapping/regularization/regularizer/transmittance_prune.py
+@@ -0,0 +1,72 @@
++"""Transmittance-contribution pruning: drop deep-interior Gaussians to empty the interior.
++
++Per-Gaussian peak_i = max over training rays of the occlusion contribution Gt_i*Tprev_i at the
++T_p=tau crossing (ours_stochastic), in [0,1]; score_i = the same contribution summed over rays.
++Two rules:
++- mode "abs" (the static default): remove every Gaussian whose peak <= prune_abs_thresh, at fixed
++  prune_iterations;
++- mode "frac" (Dynamic Shells' rule, dynamic_shells/particle_control/prune.py): at every
++  densification round, remove the lowest `frac` of the criterion (peak = max, score = sum over views), at
++  most `max_prune_frac` of the Gaussians per round (lowest first), never all of them.
++Returns an optimizer-safe REMOVE mask for GaussianModel.prune_points (True == remove); pair with a filter_3D
++recompute.
++"""
++import torch
++
++from gaussian_renderer.ours_stochastic import accumulate_surface_score
++
++
++@torch.no_grad()
++def accumulate_criterion(gaussians, views, pipe, bg, kernel_size=0.0, tau=0.5, view_stride=1):
++    """(peaks, scores): peak = max over views of the per-ray contribution, score = its sum over views."""
++    device = gaussians.get_xyz.device
++    N = gaussians.get_xyz.shape[0]
++    peaks = torch.zeros(N, device=device)
++    scores = torch.zeros(N, device=device)
++    for v in list(views)[:: max(int(view_stride), 1)]:
++        score, peak = accumulate_surface_score(v, gaussians, pipe, bg, kernel_size=kernel_size,
++                                               tau=tau, return_peak=True)
++        peaks = torch.maximum(peaks, peak)
++        scores = scores + score
++    return peaks, scores
++
++
++@torch.no_grad()
++def compute_transmittance_prune_mask(gaussians, views, pipe, bg, kernel_size=0.0, tau=0.5,
++                                     prune_abs_thresh=1e-2, view_stride=1, mode="abs", criterion="peak",
++                                     frac=0.05, max_prune_frac=0.10):
++    """Remove mask (True == REMOVE) + stats = {n_total, n_prune, peak_max, peak_median, thr, mode, criterion}."""
++    peaks, scores = accumulate_criterion(gaussians, views, pipe, bg, kernel_size, tau, view_stride)
++    N = peaks.numel()
++    peak_max = float(peaks.max()) if N else 0.0
++    if mode == "abs":
++        thr = float(prune_abs_thresh)
++        prune_mask = (peaks <= thr) if peak_max > 0.0 else torch.zeros_like(peaks, dtype=torch.bool)
++        capped = False
++    elif mode == "frac":
++        crit = peaks if criterion == "peak" else scores
++        q = min(max(float(frac), 0.0), 1.0)
++        thr = float(torch.quantile(crit.float(), q)) if (q > 0 and N) else -1.0
++        prune_mask = crit <= thr
++        if peak_max <= 0.0:  # GW's guard: a cloud that scores zero everywhere must not delete itself
++            prune_mask = torch.zeros_like(prune_mask)
++        limit = int(float(max_prune_frac) * N)
++        capped = int(prune_mask.sum()) > limit
++        if capped:  # the lowest criterion first, as Dynamic Shells' `_cap_part`
++            idx = torch.where(prune_mask)[0]
++            keep = torch.zeros_like(prune_mask)
++            keep[idx[torch.argsort(crit[idx])[:limit]]] = True
++            prune_mask = keep
++    else:
++        raise ValueError(f"unknown transmittance prune mode {mode!r}")
++    stats = {
++        "n_total": int(N),
++        "n_prune": int(prune_mask.sum()),
++        "peak_max": peak_max,
++        "peak_median": float(peaks.median()) if N else 0.0,
++        "thr": thr,
++        "mode": mode,
++        "criterion": criterion if mode == "frac" else "peak",
++        "capped": bool(capped),
++    }
++    return prune_mask, stats
+diff --git a/gaussian_wrapping/regularization/sdf/depth_fusion.py b/gaussian_wrapping/regularization/sdf/depth_fusion.py
+index 056fe38..7b66e5a 100644
+--- a/gaussian_wrapping/regularization/sdf/depth_fusion.py
++++ b/gaussian_wrapping/regularization/sdf/depth_fusion.py
+@@ -620,8 +620,13 @@ def evaluate_mesh_colors(
+     else:
+         mesh_renderer = MeshRenderer(mesh_rasterizer)
+     
++    n_skipped = 0
+     for cam_id, view in enumerate(tqdm(views, desc=f"Computing vertex colors")):
+         faces_mask = is_in_view_frustum(mesh.verts, view)[mesh.faces].any(axis=1)
++        if not bool(faces_mask.any()):
++            # Skip views with no in-frustum faces: empty render -> None fragments -> pix_to_face crash.
++            n_skipped += 1
++            continue
+         render_pkg = mesh_renderer(
+             Meshes(verts=mesh.verts, faces=mesh.faces[faces_mask]),
+             cam_idx=cam_id,
+@@ -643,6 +648,12 @@ def evaluate_mesh_colors(
+             softmax_temperature=1.0,
+         )
+ 
++    if n_skipped:
++        print(f"[WARN] evaluate_mesh_colors: {n_skipped}/{len(views)} views had zero in-frustum "
++              f"faces and were skipped. If this is most/all views, the vertex colors are "
++              f"unreliable -- check that camera.zfar scales with the scene extent "
++              f"(scene/cameras.py).")
++
+     field_values = tsdf_volume.return_field_values()
+     if return_hit_mask:
+         return field_values["colors"], field_values["tsdf"][..., 0] > -1.1
+diff --git a/gaussian_wrapping/scene/__init__.py b/gaussian_wrapping/scene/__init__.py
+index f25f9e0..ec218c0 100644
+--- a/gaussian_wrapping/scene/__init__.py
++++ b/gaussian_wrapping/scene/__init__.py
+@@ -17,6 +17,7 @@ from scene.dataset_readers import sceneLoadTypeCallbacks
+ from scene.gaussian_model import GaussianModel
+ from arguments import ModelParams
+ from utils.camera_utils import cameraList_from_camInfos, camera_to_JSON
++from utils.graphics_utils import add_random_points
+ 
+ class Scene:
+ 
+@@ -45,6 +46,15 @@ class Scene:
+         elif os.path.exists(os.path.join(args.source_path, "transforms_train.json")):
+             print("Found transforms_train.json file, assuming Blender data set!")
+             scene_info = sceneLoadTypeCallbacks["Blender"](args.source_path, args.white_background, args.eval)
++        elif os.path.exists(os.path.join(args.source_path, "train_meta.json")):
++            print("Found train_meta.json, assuming Dynamic3DGaussians data set!")
++            scene_info = sceneLoadTypeCallbacks["DynamicGaussians"](
++                args.source_path, args.eval,
++                frame=getattr(args, "frame", 0),
++                use_seg_mask=getattr(args, "use_seg_mask", False),
++                seg_filter_init=getattr(args, "seg_filter_init", False),
++                init_ply=getattr(args, "init_ply", ""),
++                cache_dir=self.model_path)   # derived ply goes under the writable model_path
+         else:
+             assert False, "Could not recognize scene type!"
+ 
+@@ -70,9 +80,9 @@ class Scene:
+ 
+         for resolution_scale in resolution_scales:
+             print("Loading Training Cameras")
+-            self.train_cameras[resolution_scale] = cameraList_from_camInfos(scene_info.train_cameras, resolution_scale, args)
++            self.train_cameras[resolution_scale] = cameraList_from_camInfos(scene_info.train_cameras, resolution_scale, args, self.cameras_extent)
+             print("Loading Test Cameras")
+-            self.test_cameras[resolution_scale] = cameraList_from_camInfos(scene_info.test_cameras, resolution_scale, args)
++            self.test_cameras[resolution_scale] = cameraList_from_camInfos(scene_info.test_cameras, resolution_scale, args, self.cameras_extent)
+ 
+         if self.loaded_iter:
+             self.gaussians.load_ply(os.path.join(self.model_path,
+@@ -80,7 +90,17 @@ class Scene:
+                                                            "iteration_" + str(self.loaded_iter),
+                                                            "point_cloud.ply"))
+         else:
+-            self.gaussians.create_from_pcd(scene_info.point_cloud, self.cameras_extent)
++            pcd = scene_info.point_cloud
++            n_random = getattr(args, "random_background_points", 0)
++            if n_random > 0:
++                if pcd is None:
++                    raise ValueError("--random_background_points set but base point cloud is None")
++                center = -scene_info.nerf_normalization["translate"]   # avg camera center
++                radius = scene_info.nerf_normalization["radius"]       # scene extent
++                pcd = add_random_points(pcd, n_random, center, radius)
++                print(f"[init] +{n_random} random bg pts "
++                      f"(center={center}, radius={float(radius):.4f}); total={pcd.points.shape[0]}")
++            self.gaussians.create_from_pcd(pcd, self.cameras_extent)
+ 
+     def save(self, iteration):
+         point_cloud_path = os.path.join(self.model_path, "point_cloud/iteration_{}".format(iteration))
+diff --git a/gaussian_wrapping/scene/cameras.py b/gaussian_wrapping/scene/cameras.py
+index 7085a4c..17c7eba 100644
+--- a/gaussian_wrapping/scene/cameras.py
++++ b/gaussian_wrapping/scene/cameras.py
+@@ -13,12 +13,14 @@ import math
+ import torch
+ from torch import nn
+ import numpy as np
+-from utils.graphics_utils import getWorld2View2, getProjectionMatrix
++from utils.graphics_utils import getWorld2View2, getProjectionMatrix, getProjectionMatrixCenterShift
+ 
+ class Camera(nn.Module):
+     def __init__(self, colmap_id, R, T, FoVx, FoVy, image, gt_alpha_mask,
+                  image_name, uid,
+-                 trans=np.array([0.0, 0.0, 0.0]), scale=1.0, data_device = "cuda"
++                 trans=np.array([0.0, 0.0, 0.0]), scale=1.0, data_device = "cuda",
++                 cx=None, cy=None, respect_principal_point=False,
++                 scene_extent=None
+                  ):
+         super(Camera, self).__init__()
+ 
+@@ -48,21 +50,37 @@ class Camera(nn.Module):
+             # self.original_image *= torch.ones((1, self.image_height, self.image_width), device=self.data_device)
+             self.gt_mask = None
+ 
+-        self.zfar = 100.0
+-        self.znear = 0.01
++        # Scale the far plane by scene extent so raw-metric/COLMAP scenes aren't fully frustum-culled (Python-side only).
++        self.znear = 0.01  # below all content at every scale; never over-culls
++        self.zfar = 100.0 if scene_extent is None else 100.0 * float(scene_extent)
++        # Used by the ours rasterizer's median-depth window auto-scaling.
++        self.scene_extent = float(scene_extent) if scene_extent is not None else None
+ 
+         self.trans = trans
+         self.scale = scale
+ 
++        # Off-center principal point only when requested AND provided; else centered/symmetric.
++        self.respect_principal_point = respect_principal_point and (cx is not None) and (cy is not None)
++
+         self.world_view_transform = torch.tensor(getWorld2View2(R, T, trans, scale)).transpose(0, 1).cuda()
+-        self.projection_matrix = getProjectionMatrix(znear=self.znear, zfar=self.zfar, fovX=self.FoVx, fovY=self.FoVy).transpose(0,1).cuda()
++        if self.respect_principal_point:
++            self.projection_matrix = getProjectionMatrixCenterShift(
++                znear=self.znear, zfar=self.zfar, fovX=self.FoVx, fovY=self.FoVy,
++                cx=cx, cy=cy, width=self.image_width, height=self.image_height,
++            ).transpose(0, 1).cuda()
++        else:
++            self.projection_matrix = getProjectionMatrix(znear=self.znear, zfar=self.zfar, fovX=self.FoVx, fovY=self.FoVy).transpose(0,1).cuda()
+         self.full_proj_transform = (self.world_view_transform.unsqueeze(0).bmm(self.projection_matrix.unsqueeze(0))).squeeze(0)
+         self.camera_center = self.world_view_transform.inverse()[3, :3]
+-        
++
+         self.Fx = self.image_width / (2 * math.tan(self.FoVx / 2.))
+         self.Fy = self.image_height / (2 * math.tan(self.FoVy / 2.))
+-        self.Cx = float(self.image_width - 1) / 2
+-        self.Cy = float(self.image_height - 1) / 2
++        if self.respect_principal_point:
++            self.Cx = float(cx)
++            self.Cy = float(cy)
++        else:
++            self.Cx = float(self.image_width - 1) / 2
++            self.Cy = float(self.image_height - 1) / 2
+         
+         # self.gt_mask = None
+     
+diff --git a/gaussian_wrapping/scene/dataset_readers.py b/gaussian_wrapping/scene/dataset_readers.py
+index 6648e55..de820d9 100644
+--- a/gaussian_wrapping/scene/dataset_readers.py
++++ b/gaussian_wrapping/scene/dataset_readers.py
+@@ -34,6 +34,9 @@ class CameraInfo(NamedTuple):
+     image_name: str
+     width: int
+     height: int
++    # Principal point in pixels (full-res); None if unavailable; honored via --respect_principal_point.
++    cx: float = None
++    cy: float = None
+ 
+ class SceneInfo(NamedTuple):
+     point_cloud: BasicPointCloud
+@@ -86,20 +89,25 @@ def readColmapCameras(cam_extrinsics, cam_intrinsics, images_folder):
+             focal_length_x = intr.params[0]
+             FovY = focal2fov(focal_length_x, height)
+             FovX = focal2fov(focal_length_x, width)
++            cx = intr.params[1]
++            cy = intr.params[2]
+         elif intr.model=="PINHOLE":
+             focal_length_x = intr.params[0]
+             focal_length_y = intr.params[1]
+             FovY = focal2fov(focal_length_y, height)
+             FovX = focal2fov(focal_length_x, width)
++            cx = intr.params[2]
++            cy = intr.params[3]
+         else:
+             assert False, "Colmap camera model not handled: only undistorted datasets (PINHOLE or SIMPLE_PINHOLE cameras) supported!"
+ 
+         image_path = os.path.join(images_folder, os.path.basename(extr.name))
+-        image_name = os.path.basename(image_path).split(".")[0]
++        image_name = Path(image_path).stem
+         image = Image.open(image_path)
+ 
+         cam_info = CameraInfo(uid=uid, R=R, T=T, FovY=FovY, FovX=FovX, image=image,
+-                              image_path=image_path, image_name=image_name, width=width, height=height)
++                              image_path=image_path, image_name=image_name, width=width, height=height,
++                              cx=cx, cy=cy)
+         cam_infos.append(cam_info)
+     sys.stdout.write('\n')
+     return cam_infos
+@@ -162,8 +170,10 @@ def readColmapSceneInfo(path, images, eval, llffhold=8):
+             bin_path = os.path.join(path, f"{sparse_folder}", "points3D.bin")
+             txt_path = os.path.join(path, f"{sparse_folder}", "points3D.txt")
+ 
+-            xyz, rgb, _ = read_points3D_binary(bin_path)
+-            storePly(ply_path, xyz, rgb)
++            # Convert points3D.bin -> .ply only when missing; re-writing every load corrupts concurrent readers.
++            if not os.path.exists(ply_path):
++                xyz, rgb, _ = read_points3D_binary(bin_path)
++                storePly(ply_path, xyz, rgb)
+             pcd = fetchPly(ply_path)
+ 
+             scene_info = SceneInfo(point_cloud=pcd,
+@@ -185,7 +195,10 @@ def readCamerasFromTransforms(path, transformsfile, white_background, extension=
+ 
+         frames = contents["frames"]
+         for idx, frame in enumerate(frames):
+-            cam_name = os.path.join(path, frame["file_path"] + extension)
++            file_path = frame["file_path"]
++            if not file_path.endswith(extension):
++                file_path += extension
++            cam_name = os.path.join(path, file_path)
+ 
+             # NeRF 'transform_matrix' is a camera-to-world transform
+             c2w = np.array(frame["transform_matrix"])
+@@ -206,8 +219,8 @@ def readCamerasFromTransforms(path, transformsfile, white_background, extension=
+             bg = np.array([1,1,1]) if white_background else np.array([0, 0, 0])
+ 
+             norm_data = im_data / 255.0
+-            arr = norm_data[:,:,:3] * norm_data[:, :, 3:4] + bg * (1 - norm_data[:, :, 3:4])
+-            image = Image.fromarray(np.array(arr*255.0, dtype=np.byte), "RGB")
++            arr = np.concatenate([norm_data[:,:,:3], norm_data[:, :, 3:4]], axis=2)
++            image = Image.fromarray(np.array(arr*255.0, dtype=np.uint8), "RGBA")
+ 
+             fovy = focal2fov(fov2focal(fovx, image.size[0]), image.size[1])
+             FovY = fovy 
+@@ -254,7 +267,98 @@ def readNerfSyntheticInfo(path, white_background, eval, extension=".png"):
+                            ply_path=ply_path)
+     return scene_info
+ 
++def readDynamicGaussiansCameras(path, meta, frame, use_seg_mask):
++    """Build a CameraInfo list for one timestep `frame` of a Dynamic3DGaussians meta dict.
++
++    The D3DG `w2c` is already an OpenCV/COLMAP world-to-camera matrix (camera looks +Z, Y down),
++    so the COLMAP-path mapping applies verbatim: R = transpose(w2c[:3,:3]), T = w2c[:3,3]
++    (GW stores R transposed for glm; getWorld2View2 re-transposes it). No axis flip is needed.
++    When `use_seg_mask`, the binary seg PNG is packed as the image alpha channel so the existing
++    loadCam RGBA-split routes it to Camera.gt_mask (foreground-only supervision). Test cameras have
++    no seg dir, so masks are attached per-camera only when the seg file exists.
++    """
++    w, h = int(meta["w"]), int(meta["h"])
++    cam_infos = []
++    for c in range(len(meta["fn"][frame])):
++        K = np.array(meta["k"][frame][c], dtype=np.float64)
++        w2c = np.array(meta["w2c"][frame][c], dtype=np.float64)
++        fx, fy, cx, cy = K[0, 0], K[1, 1], K[0, 2], K[1, 2]
++        R = np.transpose(w2c[:3, :3])
++        T = w2c[:3, 3]
++
++        fn = meta["fn"][frame][c]                       # "<camId>/<frame>.jpg"
++        image_path = os.path.join(path, "ims", fn)
++        image = Image.open(image_path).convert("RGB")
++        assert image.size == (w, h), f"{image_path} size {image.size} != meta ({w},{h})"
++
++        if use_seg_mask:
++            seg_path = os.path.join(path, "seg", fn.replace(".jpg", ".png"))
++            if os.path.exists(seg_path):
++                seg = np.array(Image.open(seg_path).convert("L"))   # {0,255}; mode-1 -> L is load-bearing
++                image = Image.fromarray(np.dstack([np.array(image), seg]).astype(np.uint8), "RGBA")
++
++        cam_infos.append(CameraInfo(
++            uid=int(meta["cam_id"][frame][c]), R=R, T=T,
++            FovY=focal2fov(fy, h), FovX=focal2fov(fx, w),
++            image=image, image_path=image_path,
++            image_name=os.path.splitext(fn)[0].replace("/", "_"),
++            width=w, height=h, cx=cx, cy=cy))
++    return cam_infos
++
++def readDynamicGaussiansSceneInfo(path, eval, frame=0, use_seg_mask=False,
++                                  seg_filter_init=False, cache_dir=None, init_ply=""):
++    """Reader for the Dynamic 3D Gaussians multi-view video dataset.
++
++    Loads a single timestep `frame` into GW's static SceneInfo.
++    Default is a full-scene RGB fit using the complete init point cloud; `use_seg_mask` and
++    `seg_filter_init` opt into foreground-only supervision / a foreground-only init cloud.
++    """
++    train_meta = json.load(open(os.path.join(path, "train_meta.json")))
++    n_t = len(train_meta["fn"])
++    assert 0 <= frame < n_t, f"--frame {frame} out of range [0,{n_t})"
++
++    print(f"[D3DG] frame {frame}: reading train cameras")
++    train_cam_infos = readDynamicGaussiansCameras(path, train_meta, frame, use_seg_mask)
++    if eval:
++        test_meta = json.load(open(os.path.join(path, "test_meta.json")))
++        print(f"[D3DG] frame {frame}: reading test cameras")
++        test_cam_infos = readDynamicGaussiansCameras(path, test_meta, frame, use_seg_mask)
++    else:
++        test_cam_infos = []
++
++    nerf_normalization = getNerfppNorm(train_cam_infos)
++
++    if init_ply:
++        # The dataset's init_pt_cld.npz is a cloud of frame 0 only; for --frame > 0 the caller passes a cloud
++        # of that frame instead (e.g. sampled from a dynamic reconstruction), in storePly's format.
++        assert not seg_filter_init, "--seg_filter_init reads the npz's seg column; filter the --init_ply instead"
++        print(f"[D3DG] frame {frame}: init cloud {init_ply}")
++        pcd = fetchPly(init_ply)
++        xyz = np.asarray(pcd.points, dtype=np.float32)
++        rgb = np.asarray(pcd.colors, dtype=np.float32)              # fetchPly divides by 255
++    else:
++        data = np.load(os.path.join(path, "init_pt_cld.npz"))["data"]   # (N,7): xyz, rgb in [0,1], seg
++        if seg_filter_init:
++            data = data[data[:, 6] > 0.5]                               # foreground points only
++        xyz = data[:, :3].astype(np.float32)
++        rgb = data[:, 3:6].astype(np.float32)                          # already [0,1]
++
++    # publicdata is read-only input; write the derived ply under a writable cache (model_path in prod).
++    cache_dir = cache_dir or os.path.join(path, ".gw_cache")
++    os.makedirs(cache_dir, exist_ok=True)
++    tag = "_init_ply" if init_ply else ("_fg" if seg_filter_init else "")
++    ply_path = os.path.join(cache_dir, f"points3D_frame{frame}{tag}.ply")
++    storePly(ply_path, xyz, rgb * 255.0)                          # storePly expects [0,255]; fetchPly divides back
++    pcd = fetchPly(ply_path)
++
++    return SceneInfo(point_cloud=pcd,
++                     train_cameras=train_cam_infos,
++                     test_cameras=test_cam_infos,
++                     nerf_normalization=nerf_normalization,
++                     ply_path=ply_path)
++
+ sceneLoadTypeCallbacks = {
+     "Colmap": readColmapSceneInfo,
+-    "Blender" : readNerfSyntheticInfo
++    "Blender" : readNerfSyntheticInfo,
++    "DynamicGaussians": readDynamicGaussiansSceneInfo
+ }
+\ No newline at end of file
+diff --git a/gaussian_wrapping/scene/gaussian_model.py b/gaussian_wrapping/scene/gaussian_model.py
+index 9a8b81e..04b72bb 100644
+--- a/gaussian_wrapping/scene/gaussian_model.py
++++ b/gaussian_wrapping/scene/gaussian_model.py
+@@ -24,7 +24,6 @@ from utils.graphics_utils import BasicPointCloud
+ from utils.general_utils import strip_symmetric, build_scaling_rotation
+ from scene.appearance_network import AppearanceNetwork
+ from utils.sh_utils import SH2RGB
+-from utils.geometry_utils import is_in_view_frustum
+ import trimesh
+ 
+ try:
+@@ -353,6 +352,7 @@ class GaussianModel:
+         return gaussian_contribution
+     
+     def get_average_contribution(self, viewpoint_cameras: List, use_3D_filter: bool = True) -> torch.Tensor:
++        from utils.geometry_utils import is_in_view_frustum  # lazy: breaks scene<->geometry_utils import cycle
+         contributions = torch.zeros(self._xyz.shape[0], 1, device=self._xyz.device)
+         count = torch.zeros(self._xyz.shape[0], 1, device=self._xyz.device)
+         for viewpoint_camera in viewpoint_cameras:
+@@ -1542,74 +1542,6 @@ class GaussianModel:
+         return out_pts_merged, gt_merged
+     
+ 
+-    def interesction_sampling(self, scene, render_simp, iteration, args, pipe, background):
+-
+-        imp_score = torch.zeros(self._xyz.shape[0]).cuda()
+-        accum_area_max = torch.zeros(self._xyz.shape[0]).cuda()
+-        views = scene.getTrainCameras_warn_up(iteration, args.warn_until_iter, scale=1.0, scale2=2.0).copy()
+-        for view in views:
+-            render_pkg = render_simp(view, self, pipe, background, culling=self._culling[:,view.uid])
+-            
+-            accum_weights = render_pkg["accum_weights"]
+-            area_proj = render_pkg["area_proj"]
+-            area_max = render_pkg["area_max"]
+-
+-            accum_area_max = accum_area_max+area_max
+-
+-            if args.imp_metric=='outdoor':
+-                mask_t=area_max!=0
+-                temp=imp_score+accum_weights/area_proj
+-                imp_score[mask_t] = temp[mask_t]
+-            else:
+-                imp_score=imp_score+accum_weights
+-        
+-        imp_score[accum_area_max==0]=0
+-        prob = imp_score/imp_score.sum()
+-        prob = prob.cpu().numpy()
+-
+-
+-        factor=args.sampling_factor
+-        N_xyz=self._xyz.shape[0]
+-        num_sampled=int(N_xyz*factor*((prob!=0).sum()/prob.shape[0]))
+-        indices = np.random.choice(N_xyz, size=num_sampled, 
+-                                    p=prob, replace=False)
+-
+-        mask = np.zeros(N_xyz, dtype=bool)
+-        mask[indices] = True
+-
+-        self.prune_points(mask==False)
+-
+-        return self._xyz, SH2RGB(self._features_dc+0)[:,0]
+-
+-
+-    def interesction_preserving(self, scene, render_simp, iteration, args, pipe, background):
+-
+-        imp_score = torch.zeros(self._xyz.shape[0]).cuda()
+-        accum_area_max = torch.zeros(self._xyz.shape[0]).cuda()
+-        views = scene.getTrainCameras_warn_up(iteration, args.warn_until_iter, scale=1.0, scale2=2.0).copy()
+-        for view in views:
+-            render_pkg = render_simp(view, self, pipe, background, culling=self._culling[:,view.uid])
+-            
+-            accum_weights = render_pkg["accum_weights"]
+-            area_proj = render_pkg["area_proj"]
+-            area_max = render_pkg["area_max"]
+-
+-            accum_area_max = accum_area_max+area_max
+-
+-            if args.imp_metric=='outdoor':
+-                mask_t=area_max!=0 
+-                temp=imp_score+accum_weights/area_proj
+-                imp_score[mask_t] = temp[mask_t]
+-            else:
+-                imp_score=imp_score+accum_weights
+-            
+-        imp_score[accum_area_max==0]=0
+-        non_prune_mask = init_cdf_mask(importance=imp_score, thres=0.99) 
+-        self.prune_points(non_prune_mask==False)
+-
+-        return self._xyz, SH2RGB(self._features_dc+0)[:,0]
+-
+-
+     def importance_pruning(self, scene, render_simp, iteration, args, pipe, background):
+ 
+         imp_score = torch.zeros(self._xyz.shape[0]).cuda()
+@@ -1773,108 +1705,6 @@ class GaussianModel:
+         self.factor_culling = torch.cat((self.factor_culling, new_factor_culling))
+     
+ 
+-    # interesction_preserving with visibility_culling
+-    def culling_with_interesction_preserving(self, scene, render_simp, iteration, args, pipe, background):
+-
+-        imp_score = torch.zeros(self._xyz.shape[0]).cuda()
+-        accum_area_max = torch.zeros(self._xyz.shape[0]).cuda()
+-        views = scene.getTrainCameras_warn_up(iteration, args.warn_until_iter, scale=1.0, scale2=2.0).copy()
+-
+-        self._culling=torch.zeros((self._xyz.shape[0], len(views)), dtype=torch.bool, device='cuda')
+-
+-        count_rad = torch.zeros((self._xyz.shape[0],1)).cuda()
+-        count_vis = torch.zeros((self._xyz.shape[0],1)).cuda()
+-
+-        for view in views:
+-            render_pkg = render_simp(view, self, pipe, background, culling=self._culling[:,view.uid])
+-            accum_weights = render_pkg["accum_weights"]
+-            area_proj = render_pkg["area_proj"]
+-            area_max = render_pkg["area_max"]
+-
+-            accum_area_max = accum_area_max+area_max
+-
+-            if args.imp_metric=='outdoor':
+-                mask_t=area_max!=0 
+-                temp=imp_score+accum_weights/area_proj
+-                imp_score[mask_t] = temp[mask_t]
+-            else:
+-                imp_score=imp_score+accum_weights            
+-
+-            non_prune_mask = init_cdf_mask(importance=accum_weights, thres=0.99)
+-
+-            self._culling[:,view.uid]=(non_prune_mask==False)
+-
+-            count_rad[render_pkg["radii"]>0] += 1
+-            count_vis[non_prune_mask] += 1
+-
+-
+-        imp_score[accum_area_max==0]=0
+-        non_prune_mask = init_cdf_mask(importance=imp_score, thres=0.99) 
+-
+-        self.factor_culling=count_vis/(count_rad+1e-1)
+-
+-
+-        prune_mask = (count_vis<=1)[:,0]
+-        prune_mask = torch.logical_or(prune_mask, non_prune_mask==False)
+-        self.prune_points(prune_mask) 
+-
+-
+-    # interesction_sampling with visibility_culling
+-    def culling_with_interesction_sampling(self, scene, render_simp, iteration, args, pipe, background):
+-
+-        imp_score = torch.zeros(self._xyz.shape[0]).cuda()
+-        accum_area_max = torch.zeros(self._xyz.shape[0]).cuda()
+-        views = scene.getTrainCameras_warn_up(iteration, args.warn_until_iter, scale=1.0, scale2=2.0).copy()
+-
+-        self._culling=torch.zeros((self._xyz.shape[0], len(views)), dtype=torch.bool, device='cuda')
+-
+-        count_rad = torch.zeros((self._xyz.shape[0],1)).cuda()
+-        count_vis = torch.zeros((self._xyz.shape[0],1)).cuda()
+-
+-        for view in views:
+-            render_pkg = render_simp(view, self, pipe, background, culling=self._culling[:,view.uid])
+-            accum_weights = render_pkg["accum_weights"]
+-            area_proj = render_pkg["area_proj"]
+-            area_max = render_pkg["area_max"]
+-
+-            accum_area_max = accum_area_max+area_max
+-
+-            if args.imp_metric=='outdoor':
+-                mask_t=area_max!=0 
+-                temp=imp_score+accum_weights/area_proj
+-                imp_score[mask_t] = temp[mask_t]
+-            else:
+-                imp_score=imp_score+accum_weights
+-
+-            non_prune_mask = init_cdf_mask(importance=accum_weights, thres=0.99)
+-
+-            self._culling[:,view.uid]=(non_prune_mask==False)
+-
+-            count_rad[render_pkg["radii"]>0] += 1
+-            count_vis[non_prune_mask] += 1
+-
+-
+-        imp_score[accum_area_max==0]=0
+-        prob = imp_score/imp_score.sum()
+-        prob = prob.cpu().numpy()
+-
+-        factor=args.sampling_factor
+-        N_xyz=self._xyz.shape[0]
+-        num_sampled=int(N_xyz*factor*((prob!=0).sum()/prob.shape[0]))
+-        indices = np.random.choice(N_xyz, size=num_sampled, 
+-                                    p=prob, replace=False)
+-
+-        non_prune_mask = np.zeros(N_xyz, dtype=bool)
+-        non_prune_mask[indices] = True
+-
+-
+-        self.factor_culling=count_vis/(count_rad+1e-1)
+-
+-        prune_mask = (count_vis<=1)[:,0]
+-        prune_mask = torch.logical_or(prune_mask, torch.tensor(non_prune_mask==False, device='cuda'))
+-        self.prune_points(prune_mask) 
+-
+-
+     # importance_pruning with visibility_culling
+     def culling_with_importance_pruning(self, scene, render_simp, iteration, args, pipe, background):
+ 
+@@ -1914,69 +1744,6 @@ class GaussianModel:
+         features = torch.zeros((self._xyz.shape[0], 3, (self.max_sh_degree + 1) ** 2)).float().cuda()
+         self._features_rest = nn.Parameter(features[:,:,1:].transpose(1, 2).contiguous().requires_grad_(True))
+ 
+-    @torch.no_grad()
+-    def sample_surface_gaussians(self, scene, render_simp, iteration, args, pipe, background, n_samples, sampling_mask=None):
+-        imp_score = torch.zeros(self._xyz.shape[0]).cuda()
+-        accum_area_max = torch.zeros(self._xyz.shape[0]).cuda()
+-        views = scene.getTrainCameras_warn_up(iteration, args.warn_until_iter, scale=1.0, scale2=2.0).copy()
+-
+-        self._culling=torch.zeros((self._xyz.shape[0], len(views)), dtype=torch.bool, device='cuda')
+-
+-        count_rad = torch.zeros((self._xyz.shape[0],1)).cuda()
+-        count_vis = torch.zeros((self._xyz.shape[0],1)).cuda()
+-
+-        for view in views:
+-            render_pkg = render_simp(view, self, pipe, background, culling=self._culling[:,view.uid])
+-            accum_weights = render_pkg["accum_weights"]
+-            area_proj = render_pkg["area_proj"]
+-            area_max = render_pkg["area_max"]
+-
+-            accum_area_max = accum_area_max+area_max
+-
+-            if args.imp_metric=='outdoor':
+-                mask_t=area_max!=0 
+-                temp=imp_score+accum_weights/area_proj
+-                imp_score[mask_t] = temp[mask_t]
+-            else:
+-                imp_score=imp_score+accum_weights
+-
+-            non_prune_mask = init_cdf_mask(importance=accum_weights, thres=0.99)
+-
+-            self._culling[:,view.uid]=(non_prune_mask==False)
+-
+-            count_rad[render_pkg["radii"]>0] += 1
+-            count_vis[non_prune_mask] += 1
+-
+-        # Probability of each Gaussian to be sampled
+-        imp_score[accum_area_max==0]=0
+-        if sampling_mask is not None:
+-            imp_score[~sampling_mask] = 0.0
+-        
+-        prob = imp_score/imp_score.sum()
+-        prob = prob.cpu().numpy()
+-
+-        N_xyz=self._xyz.shape[0]
+-        N_nonzero_prob = (prob !=0 ).sum()
+-        
+-        # factor=args.sampling_factor
+-        # num_sampled=int(N_xyz*factor)
+-        num_sampled = min(n_samples, N_nonzero_prob)
+-        
+-        indices = np.random.choice(N_xyz, size=num_sampled, p=prob, replace=False)
+-
+-        non_prune_mask = np.zeros(N_xyz, dtype=bool)
+-        non_prune_mask[indices] = True
+-
+-        self.factor_culling=count_vis/(count_rad+1e-1)
+-
+-        # Non-sampled Gaussians
+-        prune_mask = (count_vis<=1)[:,0]
+-        prune_mask = torch.logical_or(prune_mask, torch.tensor(non_prune_mask==False, device='cuda'))
+-        
+-        # Sampled Gaussians
+-        sampled_idx = torch.arange(N_xyz, device='cuda')[~prune_mask]
+-        return sampled_idx
+-    
+     @torch.no_grad()
+     def sample_opacity_gaussians(self, n_samples, sampling_mask=None):
+         opacity = self.get_opacity_with_3D_filter.squeeze()
+@@ -2118,9 +1885,11 @@ class GaussianModel:
+         self, max_grad, min_opacity, extent, max_screen_size,
+         use_abs_grad:bool=True,
+         viewpoint_cameras: List=None,
++        max_world_size_ratio: float = 0.1,
++        N_max: int = None,
+     ):
+         assert self.use_radegs_densification
+-        
++
+         grads = self.xyz_gradient_accum / self.denom
+         grads[grads.isnan()] = 0.0
+ 
+@@ -2128,26 +1897,32 @@ class GaussianModel:
+         grads_abs[grads_abs.isnan()] = 0.0
+         ratio = (torch.norm(grads, dim=-1) >= max_grad).float().mean()
+         Q = torch.quantile(grads_abs.reshape(-1), 1 - ratio)
+-        
++
+         before = self._xyz.shape[0]
+-        self.densify_and_clone_radegs(grads, max_grad, grads_abs, Q, extent, use_abs_grad=use_abs_grad)
+-        clone = self._xyz.shape[0]
++        # N_max guard: skip clone/split once at/over the cap so a low grad threshold can't OOM (pruning still runs).
++        if N_max is not None and before >= N_max:
++            print(f"[WARNING] Gaussian count {before} >= N_max {N_max}; skipping clone/split (prune only).")
++            clone = before
++            split = before
++        else:
++            self.densify_and_clone_radegs(grads, max_grad, grads_abs, Q, extent, use_abs_grad=use_abs_grad)
++            clone = self._xyz.shape[0]
+ 
+-        self.densify_and_split_radegs(grads, max_grad, grads_abs, Q, extent, use_abs_grad=use_abs_grad)
+-        split = self._xyz.shape[0]
++            self.densify_and_split_radegs(grads, max_grad, grads_abs, Q, extent, use_abs_grad=use_abs_grad)
++            split = self._xyz.shape[0]
+ 
+         if self.use_unbounded_opacity:
+             assert viewpoint_cameras is not None
+             prune_mask = (
+-                self.get_average_contribution(viewpoint_cameras=viewpoint_cameras, use_3D_filter=False) 
++                self.get_average_contribution(viewpoint_cameras=viewpoint_cameras, use_3D_filter=False)
+                 < min_opacity
+             ).squeeze()
+         else:
+             prune_mask = (self.get_opacity < min_opacity).squeeze()
+-        
++
+         if max_screen_size is not None:
+             big_points_vs = self.max_radii2D > max_screen_size
+-            big_points_ws = self.get_scaling.max(dim=1).values > 0.1 * extent
++            big_points_ws = self.get_scaling.max(dim=1).values > max_world_size_ratio * extent
+             prune_mask = torch.logical_or(torch.logical_or(prune_mask, big_points_vs), big_points_ws)
+         self.prune_points(prune_mask)
+         prune = self._xyz.shape[0]
+diff --git a/gaussian_wrapping/scene/mesh.py b/gaussian_wrapping/scene/mesh.py
+index 0487b00..3722a7b 100644
+--- a/gaussian_wrapping/scene/mesh.py
++++ b/gaussian_wrapping/scene/mesh.py
+@@ -1,3 +1,4 @@
++import os
+ from typing import List, Union, Tuple, Optional
+ import numpy as np
+ import torch
+@@ -1077,6 +1078,8 @@ class MeshRasterizer(torch.nn.Module):
+             )
+             self.cameras = cameras
+         
++        if use_opengl and os.environ.get("GW_MESH_RASTER", "") == "cuda":
++            use_opengl = False  # headless cluster nodes: nvdiffrast's CUDA rasterizer, no EGL context
+         if use_opengl:
+             self.gl_context = dr.RasterizeGLContext()
+         else:
+@@ -1179,13 +1182,15 @@ class MeshRenderer(torch.nn.Module):
+             color_idx = features.shape[-1]
+             features = torch.cat([features, mesh.verts_colors], dim=-1)  # Shape (N, n_features)
+         
+-        # Compute image
+-        feature_img, _ = dr.interpolate(features[None], rast_out, mesh.faces)  # Shape (1, H, W, n_features)
+-        
+-        # Antialiasing for propagating gradients
+-        if use_antialiasing:
+-            feature_img = dr.antialias(feature_img, rast_out, pos, mesh.faces)  # Shape (1, H, W, n_features)
+-        
++        # Compute image. nvdiffrast's interpolate rejects a zero-width attr, which happens for a
++        # normals-only render of a colorless mesh (return_depth=False, no verts_colors). Normals are
++        # derived independently below, so skip the feature pass when there is nothing to interpolate.
++        if features.shape[-1] > 0:
++            feature_img, _ = dr.interpolate(features[None], rast_out, mesh.faces)  # Shape (1, H, W, n_features)
++            # Antialiasing for propagating gradients
++            if use_antialiasing:
++                feature_img = dr.antialias(feature_img, rast_out, pos, mesh.faces)  # Shape (1, H, W, n_features)
++
+         if return_depth:
+             output_pkg["depth"] = feature_img[..., depth_idx:depth_idx+1]  # Shape (1, H, W)
+         if return_colors:
+@@ -1274,7 +1279,7 @@ class ScalableMeshRenderer(torch.nn.Module):
+         use_antialiasing:bool=True,
+         return_pix_to_face:bool=False,
+         check_errors:bool=True,
+-        max_triangles_in_batch:int=2**24  # Corresponds to the nb of triangles above which Nvdiffrast breaks
++        max_triangles_in_batch:int=2**22  # Reduced from 2**24 to avoid subtriangle overflow
+     ):
+         n_passes = (mesh.faces.shape[0] + max_triangles_in_batch - 1) // max_triangles_in_batch
+         
+diff --git a/gaussian_wrapping/train.py b/gaussian_wrapping/train.py
+index ac93cc7..eeb85c8 100644
+--- a/gaussian_wrapping/train.py
++++ b/gaussian_wrapping/train.py
+@@ -1,7 +1,10 @@
+ import os
+ import sys
+ import gc
++import time
++import random
+ import yaml
++import json
+ from functools import partial
+ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+ ROOT_DIR = os.path.abspath(os.path.join(BASE_DIR, '..'))
+@@ -17,7 +20,6 @@ from fused_ssim import fused_ssim
+ 
+ from gaussian_renderer import network_gui
+ from gaussian_renderer import render_imp
+-import sys
+ from scene import Scene, GaussianModel
+ from utils.general_utils import safe_state
+ import uuid
+@@ -30,11 +32,17 @@ try:
+ except ImportError:
+     WANDB_FOUND = False
+ 
++try:
++    from torch.utils.tensorboard import SummaryWriter
++    TENSORBOARD_FOUND = True
++except ImportError:
++    TENSORBOARD_FOUND = False
++
+ import numpy as np
+ import time
+ 
+ from utils.geometry_utils import depth_to_normal, depth_to_normal_with_mask
+-from utils.log_utils import log_normal_field_training_progress
++from utils.log_utils import log_normal_field_training_progress, Logger, init_plane_logger, log_plane_slice
+ from regularization.regularizer.normal_field import (
+     initialize_normal_field,
+     compute_normal_field_regularization,
+@@ -55,6 +63,18 @@ from regularization.regularizer.mesh_in_the_loop import (
+     compute_mesh_in_the_loop_regularization,
+     reset_milo_state_at_next_iteration,
+ )
++from regularization.regularizer.isosurface_consistency import compute_isosurface_consistency_loss
++from regularization.regularizer.transmittance_prune import compute_transmittance_prune_mask
++from utils.rasterizer_requirements import validate_rasterizer_requirements
++
++
++def compute_photometric_loss(image, gt_image, gaussians, viewpoint_cam, opt, args):
++    if args.decoupled_appearance or args.exposure_compensation:
++        Ll1 = L1_loss_appearance(image, gt_image, gaussians, viewpoint_cam.uid)
++    else:
++        Ll1 = l1_loss(image, gt_image)
++    ssim_value = fused_ssim(image.unsqueeze(0), gt_image.unsqueeze(0), padding="valid")
++    return (1.0 - opt.lambda_dssim) * Ll1 + opt.lambda_dssim * (1.0 - ssim_value)
+ 
+ 
+ def training(
+@@ -63,6 +83,8 @@ def training(
+     checkpoint_iterations, checkpoint, 
+     debug_from, args, 
+     depth_order_config, normal_field_config, multiview_config, milo_config,
++    isosurface_config,
++    transmittance_prune_config,
+     log_interval,
+ ):
+     # ---Prepare logger--- 
+@@ -114,13 +136,33 @@ def training(
+         gaussians.restore(model_params, opt)
+         if args.use_normal_field:
+             if first_iter > normal_field_config["start_iter"]:
+-                normal_field_config["start_iter"] = first_iter + 1
++                # Resume fix: bump to first_iter (NOT first_iter+1). Kick-on stays active from
++                # first_iter+1, but the one-time reset gate `iteration == start_iter`
++                # (normal_field.py:44-46) never matches (the loop starts at first_iter+1), so the
++                # restored trained normals survive instead of being zeroed at the MILo carve iter.
++                normal_field_config["start_iter"] = first_iter
+         if args.milo:
+             if first_iter > milo_config["start_iter"]:
+                 milo_config["start_iter"] = first_iter + 1
+         if args.multiview:
+             if first_iter > multiview_config["start_multiview"]:
+                 multiview_config["start_multiview"] = first_iter + 1
++
++    # ---Time-based checkpoint/resume (static benchmark: survives Slurm preemption)---
++    # Unlike --start_checkpoint above, this does NOT move the normal-field / MILo start iterations:
++    # moving normal_field start_iter past a resume point would re-run reset_normal_features there.
++    resume_path = os.path.join(args.resume_ckpt_dir, "latest.pth") if args.resume_ckpt_dir else None
++    resume_state = None
++    if resume_path and os.path.isfile(resume_path) and not checkpoint:
++        resume_state = torch.load(resume_path, weights_only=False)
++        gaussians.restore(resume_state["model"], opt)
++        first_iter = int(resume_state["iteration"])
++        random.setstate(resume_state["py_rng"])
++        np.random.set_state(resume_state["np_rng"])
++        torch.set_rng_state(resume_state["torch_rng"])
++        torch.cuda.set_rng_state(resume_state["cuda_rng"])
++        print(f"[RESUME] Restored {resume_path} at iteration {first_iter} "
++              f"({gaussians._xyz.shape[0]} Gaussians, milo started: {resume_state.get('milo_started', False)})")
+     
+     bg_color = [1, 1, 1] if dataset.white_background else [0, 0, 0]
+     background = torch.tensor(bg_color, dtype=torch.float32, device="cuda")
+@@ -178,6 +220,10 @@ def training(
+             gaussians=gaussians,
+             milo_config=milo_config,
+         )
++        if resume_state is not None and resume_state.get("milo_started", False):
++            # Occupancies come back with the checkpoint: rebuild only the Delaunay (tets are None),
++            # do not re-carve the base occupancy as on MILo's first iteration.
++            milo_state["has_started"] = True
+     ema_mesh_depth_loss_for_log = 0.0
+     ema_mesh_normal_loss_for_log = 0.0
+     ema_occupied_centers_loss_for_log = 0.0
+@@ -186,13 +232,22 @@ def training(
+     if args.depth_order:
+         print("[INFO] Using depth order regularization.")
+         print(f"        > Using expected depth with depth_ratio {depth_order_config['depth_ratio']} for depth order regularization.")
++        if depth_order_config["deactivate_depth_order_after"] > -1:
++            print(f"        > Deactivating at iteration {depth_order_config['deactivate_depth_order_after']}.")
+         depth_priors = initialize_depth_order_supervision(
+             scene=scene,
+             config=depth_order_config,
+             device='cuda',
+         )
+     ema_depth_order_loss_for_log = 0.0
+-        
++
++    # ---Prepare Plane-slice diagnostic (grad-log-vacancy GW field on a fixed cutting plane)---
++    plane_state = None
++    if args.plane_obj:
++        plane_state = init_plane_logger(args.plane_obj, args.plane_flip_axes, args.plane_res)
++        print(f"[INFO] Plane-slice logging every {args.plane_log_interval} iters from {args.plane_obj} "
++              f"(res {args.plane_res}, view_stride {args.plane_view_stride}).")
++
+     # ---Log optimizable param groups---
+     print(f"[INFO] Found {len(gaussians.optimizer.param_groups)} optimizable param groups:")
+     n_total_params = 0
+@@ -214,6 +269,7 @@ def training(
+     # ---Start optimization loop---    
+     progress_bar = tqdm(range(first_iter, opt.iterations), desc="Training progress")
+     first_iter += 1
++    last_ckpt_time = time.time()
+ 
+     for iteration in range(first_iter, opt.iterations + 1):   
+ 
+@@ -233,7 +289,23 @@ def training(
+                 network_gui.conn = None
+ 
+         iter_start.record()
+-        gaussians.update_learning_rate(iteration)
++        if args.freeze_all_but_sdf_from_iter >= 0 and iteration >= args.freeze_all_but_sdf_from_iter:
++            # Frozen-except-SDF phase: optimize ONLY occupancy_shift (the sole SDF param). Zero every
++            # other group's LR each step and SKIP update_learning_rate (which would otherwise rewrite
++            # the xyz LR from the scheduler, un-freezing xyz). The lr=0 freeze idiom;
++            # densification is already off past 15000.
++            assert gaussians.learn_occupancy, "--freeze_all_but_sdf_from_iter requires --milo (learn_occupancy)"
++            for g in gaussians.optimizer.param_groups:
++                if g["name"] != "occupancy_shift":
++                    g["lr"] = 0.0
++            # At the freeze boundary, force ONE MILo Delaunay reset so the cached tets are rebuilt on
++            # the now-frozen geometry (the last periodic reset was on pre-freeze geometry). reset_milo
++            # is OR'd past end_reset_delaunay_iter and freeze_topology is False on the static path, so
++            # the reset fires; it is consumed once by the MILo loss call below, then persisted (Part B).
++            if iteration == args.freeze_all_but_sdf_from_iter:
++                milo_state = reset_milo_state_at_next_iteration(milo_state)
++        else:
++            gaussians.update_learning_rate(iteration)
+ 
+         # ---Update SH degree---
+         if iteration % 1000 == 0:
+@@ -252,12 +324,19 @@ def training(
+         # ---Render scene---
+         if (iteration - 1) == debug_from:
+             pipe.debug = True
++
++        bg = torch.rand((3), device="cuda") if opt.random_background else background
+             
+         reg_kick_on = iteration >= args.regularization_from_iter
+         normal_field_kick_on = args.use_normal_field and (iteration >= normal_field_config["start_iter"])
+         depth_order_kick_on = args.depth_order
++        if args.depth_order and depth_order_config["deactivate_depth_order_after"] > -1:
++            if iteration == depth_order_config["deactivate_depth_order_after"]:
++                print(f"[INFO] Deactivating depth order regularization at iteration {iteration}.")
++            depth_order_kick_on = depth_order_kick_on and (iteration < depth_order_config["deactivate_depth_order_after"])
+         multiview_kick_on = args.multiview and (iteration >= multiview_config["start_multiview"])
+         milo_kick_on = args.milo and (iteration >= milo_config["start_iter"])
++        isosurface_kick_on = args.isosurface_consistency and (iteration >= isosurface_config["start_iter"])
+         
+         render_depth_in_forward_pass = (
+             reg_kick_on 
+@@ -270,7 +349,7 @@ def training(
+         # If depth-normal regularization or normal field regularization are active,
+         # we use the rasterizer compatible with depth and normal rendering.
+         render_pkg = render(
+-            viewpoint_cam, gaussians, pipe, background,
++            viewpoint_cam, gaussians, pipe, bg,
+             require_coord=False, 
+             require_depth=render_depth_in_forward_pass,
+         )
+@@ -281,14 +360,12 @@ def training(
+             render_pkg["visibility_filter"], render_pkg["radii"]
+         )
+         gt_image = viewpoint_cam.original_image.cuda()
++        if viewpoint_cam.gt_mask is not None:
++            alpha_mask = viewpoint_cam.gt_mask.cuda()
++            gt_image = gt_image * alpha_mask + bg.unsqueeze(-1).unsqueeze(-1) * (1.0 - alpha_mask)
+ 
+         # Rendering loss
+-        if args.decoupled_appearance or args.exposure_compensation:
+-            Ll1 = L1_loss_appearance(image, gt_image, gaussians, viewpoint_cam.uid)
+-        else:
+-            Ll1 = l1_loss(image, gt_image)
+-        ssim_value = fused_ssim(image.unsqueeze(0), gt_image.unsqueeze(0), padding="valid")
+-        loss = (1.0 - opt.lambda_dssim) * Ll1 + opt.lambda_dssim * (1.0 - ssim_value)
++        loss = compute_photometric_loss(image, gt_image, gaussians, viewpoint_cam, opt, args)
+         
+         # Depth-Normal Consistency Regularization
+         if reg_kick_on:
+@@ -379,7 +456,7 @@ def training(
+                 multiview_render_pkg = render_pkg
+             else:
+                 multiview_render_pkg = multiview_render(
+-                    viewpoint_cam, gaussians, pipe, background,
++                    viewpoint_cam, gaussians, pipe, bg,
+                     require_coord=False, 
+                     require_depth=True,
+                 )
+@@ -393,7 +470,7 @@ def training(
+                 gaussians=gaussians,
+                 render_func=render,
+                 pipe=pipe,
+-                background=background,
++                background=bg,
+                 multiview_config=multiview_config,
+                 multiview_state=multiview_state,
+                 kernel_size=0.0,
+@@ -420,7 +497,7 @@ def training(
+                 gaussians=gaussians,
+                 scene=scene,
+                 pipe=pipe,
+-                background=background,
++                background=bg,
+                 kernel_size=0.0,
+                 config=normal_field_config,
+                 normal_field_state=normal_field_state,
+@@ -446,11 +523,15 @@ def training(
+                 render_pkg=render_pkg,
+                 gaussians=gaussians,
+                 pipe=pipe,
+-                background=background,
++                background=bg,
+                 kernel_size=0.0,
+                 milo_config=milo_config,
+                 milo_state=milo_state,
+                 args=args,
++                # Use the normal-field config's std_factor (not a hardcoded 3.0) so the pivots the
++                # tets are built on match extraction's pivots exactly (extract_frame0_from_ckpt.py
++                # reads std_factor from the same config) — keeps persisted-tet reuse correct.
++                std_factor=normal_field_config["std_factor"] if normal_field_config else 3.0,
+             )
+             milo_loss = milo_pkg["milo_loss"]
+             loss = loss + milo_loss
+@@ -459,6 +540,21 @@ def training(
+             mesh_normal_loss = milo_pkg["mesh_normal_loss"]
+             occupied_centers_loss = milo_pkg["occupied_centers_loss"]
+         
++        # Isosurface-Consistency Regularization
++        # > Aligns two transmittance isosurfaces T^-1(tau1)/T^-1(tau2) (sharpens the stochastic shell).
++        # > Differentiable in the Gaussians via the ours_stochastic rasterizer (rendered internally).
++        if isosurface_kick_on:
++            iso_pkg = compute_isosurface_consistency_loss(
++                camera=viewpoint_cam, gaussians=gaussians, pipe=pipe, bg=bg, kernel_size=0.0,
++                tau_lo=isosurface_config["tau_lo"], tau_hi=isosurface_config["tau_hi"],
++                min_gap=isosurface_config["min_gap"],
++                log_compress=isosurface_config["log_compress"],
++                normal_correct=bool(isosurface_config.get("normal_correct", False)),
++                cos_min=float(isosurface_config.get("cos_min", 0.0)),
++            )
++            isosurface_loss = args.isosurface_consistency_factor * iso_pkg["isosurface_consistency_loss"]
++            loss = loss + isosurface_loss
++
+         # ---Backward pass---
+         loss.backward()
+ 
+@@ -482,7 +578,7 @@ def training(
+                 ema_occupied_centers_loss_for_log,
+             ) = log_normal_field_training_progress(
+                 args, iteration, log_interval, progress_bar, run,
+-                scene, gaussians, pipe, opt, background,
++                scene, gaussians, pipe, opt, bg,
+                 viewpoint_idx, viewpoint_cam, render_pkg, 
+                 normal_field_render_pkg if normal_field_kick_on else None, 
+                 milo_pkg if milo_kick_on else None,
+@@ -514,7 +610,25 @@ def training(
+                 ema_occupied_centers_loss_for_log,
+                 testing_iterations, saving_iterations, render,
+             )
+-            
++
++            # ---Isosurface-consistency scalars (logged directly; not threaded through the EMA tuple)---
++            if isosurface_kick_on and run is not None and log_interval and (iteration % log_interval == 0):
++                run.log({
++                    "iso/loss": float(iso_pkg["isosurface_consistency_loss"]),
++                    "iso/valid_frac": float(iso_pkg["valid_frac"]),
++                    "iso/median_gap": float(iso_pkg["median_gap"]),
++                }, step=iteration)
++
++            # ---Plane-slice diagnostic: grad-log-vacancy GW field on the fixed cutting plane---
++            if plane_state is not None and args.plane_log_interval and (iteration % args.plane_log_interval == 0):
++                log_plane_slice(
++                    gaussians=gaussians, views=scene.getTrainCameras(), pipe=pipe,
++                    kernel_size=0.0, plane_state=plane_state,
++                    out_dir=os.path.join(dataset.model_path, "plane_slices"),
++                    iteration=iteration, run=run, k_neighbors=args.plane_knn,
++                    view_stride=args.plane_view_stride, title_tag=args.plane_title_tag,
++                )
++
+             if iteration % 100 == 0:
+                 if dataset.use_unbounded_opacity:
+                     _opacity = gaussians.get_opacity_with_3D_filter.detach()
+@@ -530,13 +644,15 @@ def training(
+                 gaussians.add_densification_stats_radegs(viewspace_point_tensor, visibility_filter)
+ 
+                 if iteration > opt.densify_from_iter and iteration % opt.densification_interval == 0:
+-                    size_threshold = 20 if iteration > opt.opacity_reset_interval else None
++                    size_threshold = args.max_screen_size_px if iteration > opt.opacity_reset_interval else None
+                     if not args.use_max_size_threshold:
+                         size_threshold = None
+                     gaussians.densify_and_prune_radegs(
+-                        opt.densify_grad_threshold, 0.05, scene.cameras_extent, size_threshold, 
++                        opt.densify_grad_threshold, opt.min_opacity, scene.cameras_extent, size_threshold,
+                         use_abs_grad=args.use_abs_grad_for_densification,
+                         viewpoint_cameras=scene.getTrainCameras().copy(),
++                        max_world_size_ratio=args.max_world_size_ratio,
++                        N_max=args.N_max_gaussians,
+                     )
+                     gaussians_have_changed = True
+                     if use_mip_filter:
+@@ -557,7 +673,7 @@ def training(
+                     gaussians=gaussians,
+                     cameras=scene.getTrainCameras().copy(),
+                     pipe=pipe,
+-                    background=background,
++                    background=bg,
+                 )
+                 gaussians_have_changed = True
+                 print(f"        > Number of Gaussians after pruning: {gaussians._xyz.shape[0]}.")
+@@ -566,6 +682,65 @@ def training(
+                         cameras=scene.getTrainCameras().copy()
+                     )
+                 
++            # ---Transmittance-contribution pruning (empty the interior; keep the surface shell)---
++            # "iters" (the default): at prune_iterations. "densify" (Dynamic Shells' rule): at every
++            # densification round, right after GW's densify_and_prune (the cull phase).
++            tp_when = transmittance_prune_config.get("when", "iters") if args.transmittance_prune else None
++            tp_due = args.transmittance_prune and (
++                (tp_when == "iters" and iteration in transmittance_prune_config.get("prune_iterations", []))
++                or (tp_when == "densify" and iteration < opt.densify_until_iter
++                    and iteration > opt.densify_from_iter and iteration % opt.densification_interval == 0)
++            )
++            if tp_due:
++                print(f"[INFO] Transmittance-contribution pruning at iteration {iteration}.")
++                print(f"        > Number of Gaussians before pruning: {gaussians._xyz.shape[0]}.")
++                prune_mask, tp_stats = compute_transmittance_prune_mask(
++                    gaussians=gaussians, views=scene.getTrainCameras(), pipe=pipe, bg=bg,
++                    kernel_size=0.0, tau=transmittance_prune_config["tau"],
++                    prune_abs_thresh=transmittance_prune_config.get("prune_abs_thresh", 0.05),
++                    view_stride=transmittance_prune_config.get("view_stride", 1),
++                    mode=transmittance_prune_config.get("mode", "abs"),
++                    criterion=transmittance_prune_config.get("criterion", "peak"),
++                    frac=float(transmittance_prune_config.get("frac", 0.05)),
++                    max_prune_frac=float(transmittance_prune_config.get("max_prune_frac", 0.10)),
++                )
++                n_prune = int(prune_mask.sum())
++                if n_prune > 0:
++                    gaussians.prune_points(prune_mask)
++                    gaussians_have_changed = True
++                    # prune_points does NOT mask filter_3D -> rebuild it at the new N (else stale-length broadcast).
++                    if use_mip_filter:
++                        gaussians.compute_3D_filter(cameras=scene.getTrainCameras().copy())
++                    else:
++                        gaussians.reset_3D_filter()
++                print(f"        > Number of Gaussians after pruning: {gaussians._xyz.shape[0]} (removed {n_prune}).")
++                # Persist prune stats to disk (wandb-independent).
++                stats_path = os.path.join(dataset.model_path, "prune_stats.json")
++                try:
++                    with open(stats_path) as f:
++                        prune_stats_disk = json.load(f)
++                except (FileNotFoundError, json.JSONDecodeError):
++                    prune_stats_disk = {}
++                prune_stats_disk[str(iteration)] = {
++                    "n_before": int(tp_stats["n_total"]),
++                    "n_removed": int(n_prune),
++                    "n_after": int(gaussians._xyz.shape[0]),
++                    "removed_frac": n_prune / max(tp_stats["n_total"], 1),
++                    "peak_max": float(tp_stats["peak_max"]),
++                    "peak_median": float(tp_stats["peak_median"]),
++                    "thr": float(tp_stats["thr"]),
++                }
++                with open(stats_path, "w") as f:
++                    json.dump(prune_stats_disk, f, indent=2)
++                if run is not None:
++                    run.log({
++                        "prune/n_before": tp_stats["n_total"],
++                        "prune/n_removed": n_prune,
++                        "prune/interior_frac": n_prune / max(tp_stats["n_total"], 1),
++                        "prune/peak_max": tp_stats["peak_max"],
++                        "prune/peak_median": tp_stats["peak_median"],
++                    }, step=iteration)
++
+             # ---Normal Field Densification---
+             if args.use_normal_field:
+                 cond_1 = (
+@@ -592,7 +767,7 @@ def training(
+                         cameras=scene.getTrainCameras().copy(),
+                         scene=scene, 
+                         pipe=pipe, 
+-                        background=background, 
++                        background=bg, 
+                         kernel_size=0.0, 
+                         config=normal_field_config,
+                         normal_field_state=normal_field_state, 
+@@ -634,7 +809,7 @@ def training(
+                         gaussians=gaussians,
+                         cameras=scene.getTrainCameras().copy(),
+                         pipe=pipe,
+-                        background=background,
++                        background=bg,
+                     )
+                     gaussians_have_changed = True
+                     print(f"        > Number of Gaussians after pruning: {gaussians._xyz.shape[0]}.")
+@@ -673,7 +848,29 @@ def training(
+             # ---Save checkpoint---
+             if (iteration in checkpoint_iterations):
+                 print("\n[ITER {}] Saving Checkpoint".format(iteration))
+-                torch.save((gaussians.capture(), iteration), scene.model_path + "/chkpnt" + str(iteration) + ".pth")  
++                torch.save((gaussians.capture(), iteration), scene.model_path + "/chkpnt" + str(iteration) + ".pth")
++                # Sidecar: persist the cached MILo Delaunay tets keyed by iteration so extraction reads
++                # the SAME triangulation the SDF was optimized on (not a freshly recomputed Delaunay).
++                # capture()'s tuple is consumed positionally by restore(), so keep the tets separate.
++                if args.milo and milo_state.get("delaunay_tets") is not None:
++                    torch.save(
++                        milo_state["delaunay_tets"].detach().cpu(),
++                        os.path.join(scene.model_path, f"milo_delaunay_iter{iteration}.pt"),
++                    )
++
++            # ---Time-based resume checkpoint (atomic, latest only)---
++            debug_exit = bool(args.debug_exit_at_iter) and iteration == args.debug_exit_at_iter
++            if resume_path and iteration < opt.iterations and (
++                debug_exit or (time.time() - last_ckpt_time) > 60.0 * args.ckpt_minutes
++            ):
++                _save_resume_checkpoint(
++                    resume_path, gaussians, iteration,
++                    milo_started=bool(args.milo and milo_state["has_started"]),
++                )
++                last_ckpt_time = time.time()
++            if debug_exit:
++                print(f"[RESUME] --debug_exit_at_iter {iteration}: exiting with code 3 to simulate preemption")
++                sys.exit(3)
+                 
+         if iteration % 100 == 0:
+             torch.cuda.empty_cache()
+@@ -681,12 +878,31 @@ def training(
+ 
+     print('Num of Gaussians: %d'%(gaussians._xyz.shape[0]))
+     
+-    if WANDB_FOUND:
++    if run is not None:
+         run.finish()
+     
+     return 
+ 
+ 
++def _save_resume_checkpoint(path, gaussians, iteration, milo_started):
++    """Atomically write everything the loop needs to continue after `iteration` (latest only)."""
++    os.makedirs(os.path.dirname(path), exist_ok=True)
++    tmp = path + ".tmp"
++    t0 = time.time()
++    torch.save({
++        "model": gaussians.capture(),
++        "iteration": int(iteration),
++        "milo_started": bool(milo_started),
++        "py_rng": random.getstate(),
++        "np_rng": np.random.get_state(),
++        "torch_rng": torch.get_rng_state(),
++        "cuda_rng": torch.cuda.get_rng_state(),
++    }, tmp)
++    os.replace(tmp, path)
++    print(f"\n[RESUME] Saved {path} at iteration {iteration} ({gaussians._xyz.shape[0]} Gaussians, "
++          f"{time.time() - t0:.1f} s)")
++
++
+ def prepare_output_and_logger(dataset, args):    
+     if not dataset.model_path:
+         if os.getenv('OAR_JOB_ID'):
+@@ -701,24 +917,49 @@ def prepare_output_and_logger(dataset, args):
+     with open(os.path.join(dataset.model_path, "cfg_args"), 'w') as cfg_log_f:
+         cfg_log_f.write(str(Namespace(**vars(dataset))))
+ 
+-    # Create WandB run       
+-    global WANDB_FOUND
+-    WANDB_FOUND = (
++    if args.milo:
++        method = "milo"
++    else:
++        method = args.rasterizer  # honest label: radegs / ours / ours_stochastic
++    run_name = args.wandb_name or os.path.basename(os.path.normpath(dataset.model_path))
++
++    # Create the WandB run (optional; enabled only when project AND entity are provided).
++    wandb_enabled = (
+         WANDB_FOUND
+         and (args.wandb_project is not None)
+         and (args.wandb_entity is not None)
+     )
+-    if WANDB_FOUND:
+-        run = wandb.init(
+-            name=args.wandb_name,
++    wandb_run = None
++    if wandb_enabled:
++        wandb_dir = os.path.join(ROOT_DIR, "wandb", method)
++        os.makedirs(wandb_dir, exist_ok=True)
++        wandb_run = wandb.init(
++            name=run_name,
+             project=args.wandb_project,
+             entity=args.wandb_entity,
++            group=method,
+             config=args,
++            dir=wandb_dir,
+         )
+     else:
+-        run=None
+-        print("[INFO] WandB not found, skipping logging.")
+-    return run
++        print("[INFO] WandB not configured, skipping wandb logging.")
++
++    # TensorBoard writer in the run's directory (GW_TB_DIR overrides it); never fatal.
++    tb_writer = None
++    if TENSORBOARD_FOUND and not args.no_tensorboard:
++        tb_dir = os.environ.get("GW_TB_DIR") or os.path.join(dataset.model_path, "tb")
++        try:
++            os.makedirs(tb_dir, exist_ok=True)
++            tb_writer = SummaryWriter(tb_dir)
++            print(f"[INFO] TensorBoard logging to {tb_dir}")
++        except OSError as e:
++            print(f"[WARN] TensorBoard logging disabled: could not initialize it at {tb_dir}: {e}")
++    elif not TENSORBOARD_FOUND:
++        print("[INFO] TensorBoard not available, skipping tensorboard logging.")
++
++    if wandb_run is None and tb_writer is None:
++        return None
++    return Logger(wandb_run=wandb_run, tb_writer=tb_writer)
+ 
+ 
+ if __name__ == "__main__":
+@@ -736,15 +977,15 @@ if __name__ == "__main__":
+     parser.add_argument("--test_iterations", nargs="+", type=int, default=[])
+     parser.add_argument("--save_iterations", nargs="+", type=int, default=[])
+     parser.add_argument("--quiet", action="store_true")
+-    parser.add_argument("--checkpoint_iterations", nargs="+", type=int, default=[19_998])
++    parser.add_argument("--checkpoint_iterations", nargs="+", type=int, default=[])
+     parser.add_argument("--start_checkpoint", type=str, default = None)
+     
+     # ----- Rasterization technique -----
+-    parser.add_argument("--rasterizer", type=str, default="radegs", choices=["radegs", "ours"])
++    parser.add_argument("--rasterizer", type=str, default="radegs", choices=["radegs", "ours", "ours_stochastic"])
+     
+     # ----- Normal Field -----
+     parser.add_argument("--no_normal_field", action="store_true")
+-    parser.add_argument("--normal_field_config", type=str, default="default_regular_densification")
++    parser.add_argument("--normal_field_config", type=str, default="default_densification_off")
+     # Gaussians management
+     parser.add_argument("--dense_gaussians", action="store_true")
+     parser.add_argument("--detach_gaussian_rendering", action="store_true")
+@@ -752,12 +993,15 @@ if __name__ == "__main__":
+     # ----- Densification and Simplification -----
+     # > Inspired by Mini-Splatting2.
+     # > Used for pruning, densification and Gaussian pivots selection.
+-    parser.add_argument("--imp_metric", required=True, type=str, choices=["outdoor", "indoor"])
+     parser.add_argument("--N_max_gaussians", type=int, default=None,
+-        help="Cap Gaussian count during Normal Field Densification. If the next densification would exceed this, only the highest-error Gaussians are added up to the cap. None = no limit.")
++        help="Cap Gaussian count for BOTH the main densify path (skip clone/split once at the cap) and Normal Field Densification (add only the highest-error Gaussians up to the cap). None = no limit.")
+     parser.add_argument("--warn_until_iter", type=int, default=3000)
+     parser.add_argument("--non_maximal_pruning_iterations", nargs="+", type=int, default=[])
+     parser.add_argument("--use_max_size_threshold", action=BooleanOptionalAction, default=False)
++    parser.add_argument("--max_screen_size_px", type=int, default=20,
++        help="Screen-space size prune cap (max_radii2D > this is pruned), only when --use_max_size_threshold. Default 20 = prior hardcoded value.")
++    parser.add_argument("--max_world_size_ratio", type=float, default=0.1,
++        help="World-space size prune cap as a fraction of scene_extent (get_scaling.max > ratio*extent is pruned), only when --use_max_size_threshold. Default 0.1 = prior hardcoded value.")
+     
+     # ----- Depth-Normal consistency Regularization -----
+     # > Inspired by 2DGS, GOF, RaDe-GS...
+@@ -774,12 +1018,63 @@ if __name__ == "__main__":
+     # ----- Mesh-In-the-Loop Regularization -----
+     parser.add_argument("--milo", action="store_true")
+     parser.add_argument("--milo_config", type=str, default="default_regular_densification")
++    # Source of the frozen base occupancy used to seed the MILo SDF at reset_base_occupancy.
++    # > "ours_integrate" (default): min-over-views GOF/RaDe-GS integrated-alpha occupancy, matching
++    #   the `--sdf_mode ours` extraction reduction (pivot_based_mesh_extraction.py:232-254).
++    # > "sof_vacancy": soft max-over-views SOF lower-bound vacancy (base_occupancy = 1 - vacancy);
++    #   the historical behavior, kept as an explicit opt-in.
++    parser.add_argument("--milo_sdf_init", type=str, default="ours_integrate",
++                        choices=["sof_vacancy", "ours_integrate"])
++    # Freeze every param group except the SDF (occupancy_shift) once iteration >= N (-1 = never).
++    # Drives the "MILo optimization with all params frozen except the SDF values" phase.
++    parser.add_argument("--freeze_all_but_sdf_from_iter", type=int, default=-1)
++    # Dynamic Shells static mesh terms on the in-loop mesh (static benchmark); None keeps the config value.
++    parser.add_argument("--milo_laplacian_weight", type=float, default=None,
++                        help="uniform Laplacian on the marched surface (Dynamic Shells L_lap)")
++    parser.add_argument("--milo_shape_weight", type=float, default=None,
++                        help="AMIPS shape of every Delaunay tet (Dynamic Shells E_shape)")
++    parser.add_argument("--milo_no_mesh_loss", action="store_true",
++                        help="keep the in-loop mesh but drop its depth/normal loss")
++    # Time-based checkpoint/resume (static benchmark)
++    parser.add_argument("--resume_ckpt_dir", type=str, default=None,
++                        help="save <dir>/latest.pth every --ckpt_minutes and resume from it if present")
++    parser.add_argument("--ckpt_minutes", type=float, default=20.0)
++    parser.add_argument("--debug_exit_at_iter", type=int, default=0,
++                        help="test only: save the resume checkpoint at this iteration and exit(3)")
+     
+     # ----- Depth Order Regularization (Learned Prior) -----
+     # > This loss relies on Depth-AnythingV2, and is not used in MILo paper.
+     # > In the paper, MILo does not rely on any learned prior.
+     parser.add_argument("--depth_order", action="store_true")
+-    parser.add_argument("--depth_order_config", type=str, default="default_regular_densification")
++    parser.add_argument("--depth_order_config", type=str, default="default")
++
++    # ----- Isosurface-Consistency Regularization -----
++    # > Aligns two transmittance isosurfaces T^-1(tau1)/T^-1(tau2) to sharpen the stochastic shell.
++    # > Computed via render_ours_stochastic -> REQUIRES --rasterizer ours_stochastic
++    # >   (enforced by validate_rasterizer_requirements; hard error, not a soft warn).
++    parser.add_argument("--isosurface_consistency", action="store_true")
++    parser.add_argument("--isosurface_consistency_config", type=str, default="default")
++    parser.add_argument("--isosurface_consistency_factor", type=float, default=1.0)
++
++    # ----- Transmittance-Contribution Pruning -----
++    # > Periodically drops deep-interior Gaussians (low occlusion contribution to the surface crossing).
++    # > Scores via ours_stochastic (accumulate_surface_score) -> REQUIRES --rasterizer ours_stochastic
++    # >   (enforced by validate_rasterizer_requirements; hard error, not a soft warn).
++    parser.add_argument("--transmittance_prune", action="store_true")
++    parser.add_argument("--transmittance_prune_config", type=str, default="default")
++    parser.add_argument("--transmittance_prune_abs_thresh", type=float, default=None,
++        help="override the config's prune_abs_thresh (for sweeping the abs_peak threshold)")
++
++    # ----- Plane-slice diagnostic (grad-log-vacancy GW field on a fixed cutting plane) -----
++    # > Presence of --plane_obj enables per-iteration plane-slice logging (see utils/log_utils.py).
++    parser.add_argument("--plane_obj", type=str, default=None,
++        help="quad .obj defining the cutting plane; presence enables plane-slice logging during training")
++    parser.add_argument("--plane_log_interval", type=int, default=None, help="render a plane slice every N iters")
++    parser.add_argument("--plane_res", type=int, default=384)
++    parser.add_argument("--plane_view_stride", type=int, default=4, help="subsample cameras for the occupancy probe")
++    parser.add_argument("--plane_flip_axes", type=str, default="", help="negate these world axes of the plane, e.g. 'y'")
++    parser.add_argument("--plane_knn", type=int, default=32)
++    parser.add_argument("--plane_title_tag", type=str, default="")
+ 
+     # ----- 3D Mip Filter -----
+     # > Inspired by Mip-Splatting.
+@@ -802,6 +1097,7 @@ if __name__ == "__main__":
+     parser.add_argument("--wandb_project", type=str, default=None)
+     parser.add_argument("--wandb_entity", type=str, default=None)
+     parser.add_argument("--wandb_name", type=str, default=None)
++    parser.add_argument("--no_tensorboard", action="store_true", help="Disable TensorBoard logging.")
+     
+     args = parser.parse_args(sys.argv[1:])
+ 
+@@ -811,7 +1107,12 @@ if __name__ == "__main__":
+ 
+     print("Optimizing " + args.model_path)
+     args.use_normal_field = not args.no_normal_field
+-    
++
++    # iso-consistency / transmittance-prune are ours_stochastic-only -> fail up-front (hard error)
++    # if enabled without --rasterizer ours_stochastic, rather than silently mixing rasterizers.
++    validate_rasterizer_requirements(args)
++
++
+     if args.port == -1:
+         args.port = np.random.randint(5000, 9000)
+         print(f"Using random port: {args.port}")
+@@ -833,6 +1134,19 @@ if __name__ == "__main__":
+         with open(milo_config_file, "r") as f:
+             milo_config = yaml.safe_load(f)
+         print(f"[INFO] Using mesh-in-the-loop regularization with config: {args.milo_config}")
++        # Static-benchmark overrides (Dynamic Shells static mesh terms; 0 = off, the config default).
++        if args.milo_laplacian_weight is not None:
++            milo_config["laplacian_weight"] = float(args.milo_laplacian_weight)
++        if args.milo_shape_weight is not None:
++            milo_config["shape_weight"] = float(args.milo_shape_weight)
++        if args.milo_no_mesh_loss:
++            # Keep the in-loop Delaunay + marching (for the Laplacian / tet-shape terms) but drop the
++            # mesh depth/normal loss itself.
++            milo_config["use_depth_loss"] = False
++            milo_config["use_normal_loss"] = False
++        print(f"        > mesh depth loss {milo_config['use_depth_loss']} ({milo_config['depth_weight']}), "
++              f"mesh normal loss {milo_config['use_normal_loss']} ({milo_config['normal_weight']}), "
++              f"laplacian {milo_config.get('laplacian_weight', 0.0)}, tet shape {milo_config.get('shape_weight', 0.0)}")
+     else:
+         milo_config = None
+     
+@@ -855,9 +1169,31 @@ if __name__ == "__main__":
+         print(f"[INFO] Using normal field with config: {args.normal_field_config}")
+     else:
+         normal_field_config = None
+-    
+-    # Message for imp_metric
+-    print(f"[INFO] Using importance metric: {args.imp_metric}.")
++
++    # Load isosurface-consistency regularization config
++    if args.isosurface_consistency:
++        isosurface_config_file = os.path.join(BASE_DIR, "configs", "isosurface_consistency", f"{args.isosurface_consistency_config}.yaml")
++        with open(isosurface_config_file, "r") as f:
++            isosurface_config = yaml.safe_load(f)
++        print(f"[INFO] Using isosurface-consistency regularization with config: {args.isosurface_consistency_config}")
++    else:
++        isosurface_config = None
++
++    # Load transmittance-contribution pruning config
++    if args.transmittance_prune:
++        tprune_config_file = os.path.join(BASE_DIR, "configs", "transmittance_prune", f"{args.transmittance_prune_config}.yaml")
++        with open(tprune_config_file, "r") as f:
++            transmittance_prune_config = yaml.safe_load(f)
++        if args.transmittance_prune_abs_thresh is not None:
++            transmittance_prune_config["prune_abs_thresh"] = float(args.transmittance_prune_abs_thresh)
++            print(f"[INFO] Overriding prune_abs_thresh -> {args.transmittance_prune_abs_thresh} (from --transmittance_prune_abs_thresh).")
++        print(f"[INFO] Using transmittance-contribution pruning with config: {args.transmittance_prune_config} (mode {transmittance_prune_config.get('mode', 'abs')}, when {transmittance_prune_config.get('when', 'iters')}, iters {transmittance_prune_config.get('prune_iterations', [])})")
++        if args.rasterizer != "ours":
++            print(f"[WARN] Transmittance pruning scores via ours_stochastic; pair it with --rasterizer ours (got {args.rasterizer}).")
++        if any(it <= op.extract(args).densify_until_iter for it in transmittance_prune_config.get("prune_iterations", [])):
++            print(f"[WARN] Some prune_iterations <= densify_until_iter ({op.extract(args).densify_until_iter}); densification will refill the interior after those prunes.")
++    else:
++        transmittance_prune_config = None
+     
+     # Message for detach_gaussian_rendering
+     if args.detach_gaussian_rendering:
+@@ -875,12 +1211,23 @@ if __name__ == "__main__":
+         args.use_abs_grad_for_densification = True
+         args.mask_depth_normal = True
+         print(f"[INFO] Using Ours rasterizer. Setting mask_depth_normal to True.")
++    elif args.rasterizer == "ours_stochastic":
++        # Main rasterizer == the one iso/prune already render internally, so photometric +
++        # densification + iso + prune + the extracted surface all live on ONE field.
++        from gaussian_renderer.ours_stochastic import render_ours_stochastic as render
++        from gaussian_renderer.ours import integrate_ours as integrate
++        args.use_abs_grad_for_densification = True
++        args.mask_depth_normal = True
++        print(f"[INFO] Using Ours-Stochastic rasterizer. Setting mask_depth_normal to True.")
+     else:
+         raise ValueError(f"Invalid rasterizer: {args.rasterizer}")
+     
+     if args.multiview_rasterizer == "ours":
+         print(f"[INFO] Using Ours rasterizer for multiview regularization.")
+         from gaussian_renderer.ours import render_ours as multiview_render
++    elif args.multiview_rasterizer == "ours_stochastic":
++        print(f"[INFO] Using Ours-Stochastic rasterizer for multiview regularization.")
++        from gaussian_renderer.ours_stochastic import render_ours_stochastic as multiview_render
+     elif args.multiview_rasterizer is None:
+         print(f"[INFO] Using default rasterizer for multiview regularization.")
+         multiview_render = None
+@@ -904,13 +1251,15 @@ if __name__ == "__main__":
+         normal_field_config,
+         multiview_config,
+         milo_config,
++        isosurface_config,
++        transmittance_prune_config,
+         args.log_interval,
+     )
+ 
+     torch.cuda.synchronize()
+     time_end=time.time()
+     time_total=time_end-time_start
+-    print('time: %fs'%(time_total))
++    print('Training time: %fs'%(time_total))
+ 
+     time_txt_path=os.path.join(args.model_path, r'time.txt')
+     with open(time_txt_path, 'w') as f:  
+diff --git a/gaussian_wrapping/utils/camera_utils.py b/gaussian_wrapping/utils/camera_utils.py
+index adc33fb..ca34974 100644
+--- a/gaussian_wrapping/utils/camera_utils.py
++++ b/gaussian_wrapping/utils/camera_utils.py
+@@ -18,7 +18,7 @@ from utils.graphics_utils import fov2focal
+ 
+ WARNED = False
+ 
+-def loadCam(args, id, cam_info, resolution_scale):
++def loadCam(args, id, cam_info, resolution_scale, scene_extent=None):
+     orig_w, orig_h = cam_info.image.size
+ 
+     if args.resolution in [1, 2, 4, 8]:
+@@ -39,14 +39,6 @@ def loadCam(args, id, cam_info, resolution_scale):
+ 
+         scale = float(global_down) * float(resolution_scale)
+         resolution = (int(orig_w / scale), int(orig_h / scale))
+-
+-    # resized_image_rgb = PILtoTorch(cam_info.image, resolution)
+-
+-    # gt_image = resized_image_rgb[:3, ...]
+-    # loaded_mask = None
+-
+-    # if resized_image_rgb.shape[1] == 4:
+-    #     loaded_mask = resized_image_rgb[3:4, ...]
+     
+     if len(cam_info.image.split()) > 3:
+         resized_image_rgb = torch.cat([PILtoTorch(im, resolution) for im in cam_info.image.split()[:3]], dim=0)
+@@ -57,16 +49,25 @@ def loadCam(args, id, cam_info, resolution_scale):
+         loaded_mask = None
+         gt_image = resized_image_rgb
+ 
+-    return Camera(colmap_id=cam_info.uid, R=cam_info.R, T=cam_info.T, 
+-                  FoVx=cam_info.FovX, FoVy=cam_info.FovY, 
++    # Optionally honor the dataset principal point (cx, cy), scaled to the loaded resolution.
++    respect_pp = getattr(args, "respect_principal_point", False)
++    cx = cy = None
++    if respect_pp and cam_info.cx is not None and cam_info.cy is not None:
++        cx = cam_info.cx * resolution[0] / orig_w
++        cy = cam_info.cy * resolution[1] / orig_h
++
++    return Camera(colmap_id=cam_info.uid, R=cam_info.R, T=cam_info.T,
++                  FoVx=cam_info.FovX, FoVy=cam_info.FovY,
+                   image=gt_image, gt_alpha_mask=loaded_mask,
+-                  image_name=cam_info.image_name, uid=id, data_device=args.data_device)
++                  image_name=cam_info.image_name, uid=id, data_device=args.data_device,
++                  cx=cx, cy=cy, respect_principal_point=respect_pp,
++                  scene_extent=scene_extent)
+ 
+-def cameraList_from_camInfos(cam_infos, resolution_scale, args):
++def cameraList_from_camInfos(cam_infos, resolution_scale, args, scene_extent=None):
+     camera_list = []
+ 
+     for id, c in enumerate(cam_infos):
+-        camera_list.append(loadCam(args, id, c, resolution_scale))
++        camera_list.append(loadCam(args, id, c, resolution_scale, scene_extent=scene_extent))
+ 
+     return camera_list
+ 
+diff --git a/gaussian_wrapping/utils/general_utils.py b/gaussian_wrapping/utils/general_utils.py
+index bea649d..94f5af7 100644
+--- a/gaussian_wrapping/utils/general_utils.py
++++ b/gaussian_wrapping/utils/general_utils.py
+@@ -252,9 +252,11 @@ def safe_state(silent):
+ 
+     sys.stdout = F(silent)
+ 
+-    random.seed(0)
+-    np.random.seed(0)
+-    torch.manual_seed(0)
++    # Seed from GW_SEED (default 0 = upstream behaviour); the static benchmark sets GW_SEED=42.
++    seed = int(__import__('os').environ.get('GW_SEED', '0'))
++    random.seed(seed)
++    np.random.seed(seed)
++    torch.manual_seed(seed)
+     torch.cuda.set_device(torch.device("cuda:0"))
+ 
+ 
+diff --git a/gaussian_wrapping/utils/geometry_utils.py b/gaussian_wrapping/utils/geometry_utils.py
+index 0290214..e7d1a6e 100644
+--- a/gaussian_wrapping/utils/geometry_utils.py
++++ b/gaussian_wrapping/utils/geometry_utils.py
+@@ -1,6 +1,6 @@
+ import math
+ import torch
+-from typing import List, Optional, Tuple
++from typing import Dict, List, Optional, Tuple
+ from utils.general_utils import build_rotation
+ from scene.cameras import Camera
+ from tqdm import tqdm
+@@ -452,3 +452,223 @@ def sample_depth_normal(
+         "valid": mask.view(points_shape[:-1]),  # (...,)
+     }
+     return sampled_pkg
++
++
++# ---------------------------------------------------------------------------
++# Per-view mesh-normal-error map (mesh surface normals vs Gaussian depth-normal)
++#
++# Frame convention (matches regularization/regularizer/normal_field.py alignment loss and
++# densification/normal_error.compute_normal_error): everything is compared in WORLD frame.
++#   - Mesh face normals from scene.mesh are already WORLD frame (built from world-space verts).
++#   - Depth-derived normals from depth_to_normal(_with_mask) are VIEW frame, then rotated to
++#     WORLD via `camera.world_view_transform[:3,:3].T` (== view_to_world rotation).
++# The pixel error is `1 - cos(theta)`, exactly the alignment-loss form `1 - (n_a . n_b)`.
++# ---------------------------------------------------------------------------
++
++
++def render_mesh_normal_map(
++    mesh_or_path,
++    camera: Camera,
++    device: str = "cuda",
++) -> Tuple[torch.Tensor, torch.Tensor]:
++    """Rasterize a mesh from `camera` and return its per-pixel face-normal map in WORLD frame.
++
++    Args:
++        mesh_or_path: one of
++            - a path (str) to a mesh file loadable by trimesh,
++            - a trimesh.Trimesh,
++            - a scene.mesh.Meshes,
++            - an already-rendered WORLD-frame normal map tensor of shape (3, H, W) or (H, W, 3)
++              (standardized to (3, H, W) and returned as-is).
++        camera (Camera): the viewpoint camera.
++        device (str): device for freshly loaded meshes.
++
++    Returns:
++        Tuple[torch.Tensor, torch.Tensor]:
++            - normal_map: WORLD-frame per-pixel face normals, shape (3, H, W). Unhit pixels are 0.
++            - hit_mask: bool, shape (H, W). True where a mesh face was rasterized.
++    """
++    # Already a normal-map tensor -> just standardize shape and derive the hit mask.
++    if torch.is_tensor(mesh_or_path):
++        nm = mesh_or_path
++        if nm.dim() == 3 and nm.shape[-1] == 3 and nm.shape[0] != 3:
++            nm = nm.permute(2, 0, 1)  # (H, W, 3) -> (3, H, W)
++        return nm, (nm.abs().sum(dim=0) > 1e-6)
++
++    # Lazy imports (heavy / require nvdiffrast) so importing this module stays light.
++    import numpy as np
++    import trimesh
++    from scene.mesh import Meshes, MeshRasterizer, MeshRenderer
++
++    H, W = camera.image_height, camera.image_width
++    if isinstance(mesh_or_path, Meshes):
++        mesh = mesh_or_path
++    else:
++        m = mesh_or_path if isinstance(mesh_or_path, trimesh.Trimesh) else trimesh.load(mesh_or_path, process=False)
++        if len(m.faces) == 0:
++            return (torch.zeros(3, H, W, device=device),
++                    torch.zeros(H, W, dtype=torch.bool, device=device))
++        verts = torch.tensor(np.asarray(m.vertices), dtype=torch.float32, device=device)
++        faces = torch.tensor(np.asarray(m.faces), dtype=torch.int32, device=device)
++        mesh = Meshes(verts=verts, faces=faces)
++
++    renderer = MeshRenderer(MeshRasterizer(cameras=[camera], use_opengl=True))
++    pkg = renderer(mesh=mesh, cameras=[camera], cam_idx=0, return_depth=False,
++                   return_normals=True, use_antialiasing=True, check_errors=True)
++    normal_map = pkg["normals"][0].permute(2, 0, 1)  # (1,H,W,3) -> (H,W,3) -> (3,H,W), WORLD frame
++    return normal_map, (normal_map.abs().sum(dim=0) > 1e-6)
++
++
++def target_normal_map_from_depth(
++    camera: Camera,
++    render_pkg: Optional[Dict[str, torch.Tensor]] = None,
++    depth: Optional[torch.Tensor] = None,
++    normal_to_use: str = "median_depth",
++    mask_depth_normal: bool = True,
++) -> Tuple[torch.Tensor, torch.Tensor]:
++    """Build the depth-derived TARGET normal map in WORLD frame, matching the normal-field
++    alignment loss / densification `compute_normal_error` convention (median_depth by default,
++    as in configs/normal_field/default_regular_densification.yaml).
++
++    The depth map is unprojected to a VIEW-space normal via depth_to_normal(_with_mask), then
++    rotated VIEW->WORLD with `camera.world_view_transform[:3,:3].T`.
++
++    Args:
++        camera (Camera): the viewpoint.
++        render_pkg (dict, optional): a Gaussian render package exposing "median_depth"/"expected_depth"
++            (e.g. from render_ours / render_ours_stochastic).
++        depth (Tensor, optional): a (1, H, W) depth map to use directly (overrides render_pkg).
++        normal_to_use (str): "median_depth" (default) or "expected_depth" (key read from render_pkg).
++        mask_depth_normal (bool): if True, use depth_to_normal_with_mask and return a validity mask
++            (auto-True for the ours / ours_stochastic rasterizers).
++
++    Returns:
++        Tuple[torch.Tensor, torch.Tensor]:
++            - target_normal: WORLD-frame normal map, shape (3, H, W).
++            - valid_mask: bool, shape (H, W). True where the depth-normal is valid
++              (all-True if mask_depth_normal is False).
++    """
++    assert normal_to_use in ("median_depth", "expected_depth"), \
++        f"normal_to_use must be 'median_depth' or 'expected_depth', got {normal_to_use}"
++    if depth is None:
++        assert render_pkg is not None and normal_to_use in render_pkg, \
++            f"render_pkg must provide '{normal_to_use}' when depth is None"
++        depth = render_pkg[normal_to_use]  # (1, H, W)
++
++    if mask_depth_normal:
++        depth_normal, valid = depth_to_normal_with_mask(camera, depth)  # (3, H, W), (1, H, W)
++        valid = valid.squeeze(0)  # (H, W)
++    else:
++        depth_normal = depth_to_normal(camera, depth, None)  # (3, H, W)
++        valid = torch.ones_like(depth_normal[0], dtype=torch.bool)  # (H, W)
++
++    view_to_world = camera.world_view_transform[:3, :3].permute(-1, -2)
++    target_normal = (depth_normal.permute(1, 2, 0) @ view_to_world).permute(2, 0, 1)  # (3, H, W)
++    return target_normal, valid
++
++
++def compute_mesh_normal_error_map(
++    mesh_normal_map: torch.Tensor,
++    target_normal_map: torch.Tensor,
++    mask: Optional[torch.Tensor] = None,
++    fold_sign: bool = False,
++    eps: float = 1e-6,
++) -> Dict[str, torch.Tensor]:
++    """Per-pixel normal-agreement error between two normal maps expressed in the SAME frame.
++
++    error = 1 - cos(theta), matching the normal-field alignment loss form `1 - (n_a . n_b)`.
++    Both inputs are (re)normalized. Pixels where either normal is ~zero (unhit / invalid) are
++    excluded from `mask` and get error 0.
++
++    Args:
++        mesh_normal_map (Tensor): (3, H, W) or (H, W, 3).
++        target_normal_map (Tensor): (3, H, W) or (H, W, 3), SAME frame as mesh_normal_map.
++        mask (Tensor, optional): extra (H, W) bool mask AND-ed with the derived validity mask.
++        fold_sign (bool): if True use `1 - |cos|` so a globally winding-flipped mesh normal still
++            reads as low error (winding-invariant). Default False = signed, exactly matches the
++            alignment loss. (MILo marching-tetra normals are outward-facing, so for front-facing
++            visible geometry the signed form already agrees with the camera-facing depth normal.)
++        eps: numerical floor.
++
++    Returns:
++        dict:
++            - "error_map"   (H, W): 1 - cos (or 1 - |cos|), 0 outside the mask.
++            - "cos_map"     (H, W): cosine of the angle, 0 outside the mask.
++            - "degrees_map" (H, W): angular error in degrees, 0 outside the mask.
++            - "mask"        (H, W) bool: valid pixels (mesh hit AND target valid AND `mask`).
++    """
++    def _chw(n: torch.Tensor) -> torch.Tensor:
++        if n.dim() == 3 and n.shape[-1] == 3 and n.shape[0] != 3:
++            n = n.permute(2, 0, 1)
++        return n
++
++    a = _chw(mesh_normal_map)
++    b = _chw(target_normal_map)
++
++    valid = (a.norm(dim=0) > eps) & (b.norm(dim=0) > eps)  # (H, W)
++    if mask is not None:
++        valid = valid & mask.to(device=valid.device, dtype=torch.bool)
++
++    a = torch.nn.functional.normalize(a, dim=0, eps=eps)
++    b = torch.nn.functional.normalize(b, dim=0, eps=eps)
++    cos = (a * b).sum(dim=0)  # (H, W)
++    if fold_sign:
++        cos = cos.abs()
++    cos = cos.clamp(-1.0, 1.0)
++
++    error_map = 1.0 - cos
++    degrees_map = torch.rad2deg(torch.arccos(cos))
++
++    zero = torch.zeros_like(error_map)
++    return {
++        "error_map": torch.where(valid, error_map, zero),
++        "cos_map": torch.where(valid, cos, zero),
++        "degrees_map": torch.where(valid, degrees_map, zero),
++        "mask": valid,
++    }
++
++
++def compute_mesh_vs_gaussian_normal_error_map(
++    mesh_or_path,
++    camera: Camera,
++    render_pkg: Optional[Dict[str, torch.Tensor]] = None,
++    depth: Optional[torch.Tensor] = None,
++    normal_to_use: str = "median_depth",
++    mask_depth_normal: bool = True,
++    fold_sign: bool = False,
++    device: str = "cuda",
++) -> Tuple[torch.Tensor, torch.Tensor, Dict[str, torch.Tensor]]:
++    """One-call per-view mesh-normal-error map.
++
++    Renders the mesh's WORLD-frame normals, builds the WORLD-frame depth-derived TARGET normal
++    (median_depth by default, matching configs/normal_field/default_regular_densification.yaml's
++    `densification_normal_to_use`), and computes their per-pixel 1-cos error, masked to pixels
++    where the mesh was hit AND the target depth-normal is valid.
++
++    Args:
++        mesh_or_path: mesh path / trimesh.Trimesh / scene.mesh.Meshes / pre-rendered WORLD normal
++            map (see render_mesh_normal_map).
++        camera (Camera): the viewpoint.
++        render_pkg (dict, optional): Gaussian render package with "median_depth"/"expected_depth".
++        depth (Tensor, optional): (1, H, W) depth map to use directly instead of render_pkg.
++        normal_to_use (str): "median_depth" (default) or "expected_depth".
++        mask_depth_normal (bool): mask invalid depth-normal pixels (auto-True for ours/ours_stochastic).
++        fold_sign (bool): winding-invariant error (see compute_mesh_normal_error_map).
++        device (str): device for freshly loaded meshes.
++
++    Returns:
++        Tuple[Tensor, Tensor, dict]:
++            - mesh_normal_map   (3, H, W) WORLD frame,
++            - target_normal_map (3, H, W) WORLD frame,
++            - error_pkg: dict from compute_mesh_normal_error_map.
++    """
++    mesh_normal_map, mesh_hit = render_mesh_normal_map(mesh_or_path, camera, device=device)
++    target_normal_map, target_valid = target_normal_map_from_depth(
++        camera, render_pkg=render_pkg, depth=depth,
++        normal_to_use=normal_to_use, mask_depth_normal=mask_depth_normal,
++    )
++    error_pkg = compute_mesh_normal_error_map(
++        mesh_normal_map, target_normal_map,
++        mask=mesh_hit & target_valid, fold_sign=fold_sign,
++    )
++    return mesh_normal_map, target_normal_map, error_pkg
+diff --git a/gaussian_wrapping/utils/graphics_utils.py b/gaussian_wrapping/utils/graphics_utils.py
+index 5327509..36c3881 100644
+--- a/gaussian_wrapping/utils/graphics_utils.py
++++ b/gaussian_wrapping/utils/graphics_utils.py
+@@ -13,12 +13,40 @@ import torch
+ import math
+ import numpy as np
+ from typing import NamedTuple
++from utils.sh_utils import SH2RGB
+ 
+ class BasicPointCloud(NamedTuple):
+     points : np.array
+     colors : np.array
+     normals : np.array
+ 
++def add_random_points(pcd: BasicPointCloud, num_points: int, center, radius, seed: int = 0) -> BasicPointCloud:
++    """Return a new BasicPointCloud = `pcd` + `num_points` random points sampled uniformly in
++    the ball of `radius` (the scene extent) around `center`. The original points/colors are
++    kept first and byte-for-byte unchanged. Colors are grey-ish (SH2RGB of small SH values),
++    matching the canonical 3DGS random init in readNerfSyntheticInfo. Deterministic given
++    `seed`. Pure numpy; no CUDA. Returns `pcd` unchanged on degenerate input.
++    """
++    if pcd is None:
++        raise ValueError("add_random_points: pcd is None (no base point cloud to augment)")
++    if num_points <= 0 or not (float(radius) > 0.0):          # nothing to add / degenerate scene
++        return pcd
++    rng = np.random.default_rng(seed)
++    center = np.asarray(center, dtype=np.float64).reshape(3)
++    # Uniform-in-ball: random unit direction * radius * U^(1/3).
++    dirs = rng.standard_normal((num_points, 3))
++    norms = np.linalg.norm(dirs, axis=1, keepdims=True)
++    dirs /= np.maximum(norms, 1e-12)                          # eps-clamp: no div-by-zero, deterministic
++    r = float(radius) * rng.random(num_points) ** (1.0 / 3.0)
++    xyz = center + dirs * r[:, None]
++    colors = SH2RGB(rng.random((num_points, 3)) / 255.0)
++    normals = np.zeros((num_points, 3), dtype=np.float64)
++    return BasicPointCloud(
++        points=np.concatenate([np.asarray(pcd.points), xyz], axis=0),
++        colors=np.concatenate([np.asarray(pcd.colors), colors], axis=0),
++        normals=np.concatenate([np.asarray(pcd.normals), normals], axis=0),
++    )
++
+ def geom_transform_points(points, transf_matrix):
+     P, _ = points.shape
+     ones = torch.ones(P, 1, dtype=points.dtype, device=points.device)
+@@ -70,6 +98,39 @@ def getProjectionMatrix(znear, zfar, fovX, fovY):
+     P[2, 3] = -(zfar * znear) / (zfar - znear)
+     return P
+ 
++def getProjectionMatrixCenterShift(znear, zfar, fovX, fovY, cx, cy, width, height):
++    """Projection matrix honoring an off-center principal point (cx, cy) in pixels.
++
++    Builds an asymmetric view frustum from the principal point. Reduces EXACTLY to
++    ``getProjectionMatrix(znear, zfar, fovX, fovY)`` when cx = width / 2 and cy = height / 2,
++    so centered cameras are unaffected even when this path is taken.
++
++    The RGB splat position IS honored end-to-end: the CUDA rasterizers project means via
++    this matrix (``transformPoint4x4(projmatrix)`` -> ``ndc2Pix``), so the off-center (cx, cy)
++    moves the splat to the correct pixel. NOTE: the per-pixel ray reconstruction used for
++    depth/normal/integration still hardcodes a centered principal point in the CUDA kernels
++    (the ``pixnf`` sites), so geometry outputs do not yet fully honor (cx, cy).
++    """
++    fx = width / (2.0 * math.tan(fovX / 2.0))
++    fy = height / (2.0 * math.tan(fovY / 2.0))
++
++    # x bounds intentionally (W-cx)/cx so P[0,2]=(2cx-W)/W maps the optical axis to pixel cx.
++    left = -(width - cx) * znear / fx
++    right = cx * znear / fx
++    top = cy * znear / fy
++    bottom = -(height - cy) * znear / fy
++
++    P = torch.zeros(4, 4)
++    z_sign = 1.0
++    P[0, 0] = 2.0 * znear / (right - left)
++    P[1, 1] = 2.0 * znear / (top - bottom)
++    P[0, 2] = (right + left) / (right - left)
++    P[1, 2] = (top + bottom) / (top - bottom)
++    P[3, 2] = z_sign
++    P[2, 2] = z_sign * zfar / (zfar - znear)
++    P[2, 3] = -(zfar * znear) / (zfar - znear)
++    return P
++
+ def fov2focal(fov, pixels):
+     if not isinstance(fov, torch.Tensor):
+         return pixels / (2. * math.tan(fov / 2.))
+diff --git a/gaussian_wrapping/utils/log_utils.py b/gaussian_wrapping/utils/log_utils.py
+index 80a7fd8..ad4931f 100644
+--- a/gaussian_wrapping/utils/log_utils.py
++++ b/gaussian_wrapping/utils/log_utils.py
+@@ -1,4 +1,5 @@
+ import os
++import urllib.error
+ from typing import List, Union, Dict, Any
+ import torch
+ import numpy as np
+@@ -15,6 +16,73 @@ try:
+ except ImportError:
+     pass
+ 
++
++class Logger:
++    """Fan out metrics/images to wandb and/or TensorBoard behind one interface."""
++    def __init__(self, wandb_run=None, tb_writer=None):
++        self.wandb_run = wandb_run
++        self.tb_writer = tb_writer
++
++    def log(self, data, step):
++        if self.wandb_run is not None:
++            self.wandb_run.log(data, step=step)
++        if self.tb_writer is not None:
++            for key, value in data.items():
++                if isinstance(value, (int, float)) and not isinstance(value, bool):
++                    self.tb_writer.add_scalar(key, value, step)
++
++    def add_image(self, tag, image_hwc_uint8, step):
++        if self.tb_writer is not None:
++            self.tb_writer.add_image(tag, image_hwc_uint8, step, dataformats="HWC")
++
++    def finish(self):
++        if self.wandb_run is not None:
++            self.wandb_run.finish()
++        if self.tb_writer is not None:
++            self.tb_writer.flush()
++            self.tb_writer.close()
++
++
++def init_plane_logger(plane_obj, flip_axes, res):
++    """Parse the plane .obj once and build the res x res world-space query grid.
++
++    The plane is fixed across training, so this state dict is reused by every log call.
++    `flip_axes` is a string of world axes to negate (e.g. 'y' for a Blender Y-up export).
++    """
++    from utils.plane_field import load_quad, grid_points
++    corners = load_quad(plane_obj)
++    for a in (flip_axes or ""):
++        if a in "xyz":
++            idx = {"x": 0, "y": 1, "z": 2}[a]
++            for k in corners:
++                corners[k][idx] *= -1.0
++    return {"corners": corners, "pts": grid_points(corners, res), "res": res}
++
++
++@torch.no_grad()
++def log_plane_slice(gaussians, views, pipe, kernel_size, plane_state, out_dir, iteration,
++                    run=None, k_neighbors=32, view_stride=1, title_tag=""):
++    """Evaluate the GW field on the fixed cutting plane from the live Gaussians; save iter_<n>.png (+ TB).
++
++    `view_stride` subsamples cameras for the occupancy/seen probe (grad log v is view-independent).
++    Skips (rather than crashes) a diverged fit whose means went non-finite.
++    """
++    from PIL import Image
++    from utils.plane_field import query_field, render_plane_panel
++    if not bool(torch.isfinite(gaussians.get_xyz).all()):
++        print(f"[plane] iter {iteration}: non-finite Gaussian means, skipping plane slice", flush=True)
++        return None
++    views_sub = list(views)[:: max(int(view_stride), 1)]
++    occ, seen, grad = query_field(plane_state["pts"], views_sub, gaussians, pipe, kernel_size, k_neighbors)
++    panel = render_plane_panel(occ, seen, grad, plane_state["corners"], plane_state["res"],
++                               title_tag or "slice")
++    os.makedirs(out_dir, exist_ok=True)
++    Image.fromarray(panel).save(os.path.join(out_dir, f"iter_{iteration:06d}.png"))
++    if run is not None:
++        run.add_image(f"plane/{title_tag or 'slice'}", panel, step=iteration)
++    return panel
++
++
+ def mesh_debug_plot(verts:torch.Tensor, faces:torch.Tensor, mesh_renderer:MeshRenderer, dataset:Any, iteration:int, cam_idx:int=32):
+     mesh_render_pkg_debug = mesh_renderer(
+         Meshes(verts=verts, faces=faces),
+@@ -83,6 +151,35 @@ def fix_normal_map(view, normal, normal_in_view_space=True):
+     return torch.sign((-rays_d * normal_view).sum(dim=dim_to_sum, keepdim=True)) * normal_view
+ 
+ 
++def _robust_log_range(x_2d:torch.Tensor, p_lo:float=2.0, p_hi:float=98.0):
++    """Robust [lo, hi] display range + validity mask for a depth-like map (ignores 0/non-finite pixels)."""
++    finite = torch.isfinite(x_2d)
++    valid = finite & (x_2d != 0)
++    if not bool(valid.any()):
++        return 0.0, 1.0, valid
++    v = x_2d[valid].float()
++    qs = torch.quantile(v, torch.tensor([p_lo / 100.0, 0.5, p_hi / 100.0], device=v.device))
++    lo, med, hi = float(qs[0]), float(qs[1]), float(qs[2])
++    # Floater-robust upper bound: reflect lo..med above the median so far floaters clamp to the top color.
++    hi = min(hi, med + (med - lo))
++    if hi - lo < 1e-12:
++        hi = lo + 1e-12
++    return lo, hi, valid
++
++
++def colorize_depth_for_log(x:torch.Tensor, cmap_name:str="Spectral",
++                           p_lo:float=2.0, p_hi:float=98.0, bg:float=0.0) -> torch.Tensor:
++    """Colorize a depth-like map to (H, W, 3) in [0, 1]; background (0/non-finite) -> bg, valid stretched over a robust range."""
++    x2 = x.detach().float().squeeze()
++    lo, hi, valid = _robust_log_range(x2, p_lo, p_hi)
++    norm = ((x2 - lo) / (hi - lo)).clamp(0.0, 1.0)
++    norm = torch.nan_to_num(norm, nan=0.0, posinf=1.0, neginf=0.0)
++    cmap = plt.get_cmap(cmap_name)
++    col = torch.from_numpy(cmap(norm.cpu().numpy())[..., :3]).to(torch.float32)
++    mask = valid.cpu().unsqueeze(-1)
++    return torch.where(mask, col, torch.full_like(col, bg))
++
++
+ def make_log_figure(
+     images:List[torch.Tensor],
+     nrows:Union[int, None]=None,
+@@ -118,13 +215,18 @@ def make_log_figure(
+         if log_image.shape[-1] == 3:
+             plt.imshow(log_image.clamp(min=0, max=1))
+         else:
++            d2 = log_image.squeeze(-1) if log_image.ndim == 3 else log_image
+             if type(cmap) == list:
+-                plt.imshow(log_image, cmap=cmap[i])
++                plt.imshow(d2, cmap=cmap[i])
++            elif log_image.dtype == torch.bool:
++                plt.imshow(d2, cmap="gray")
+             else:
+-                if log_image.dtype == torch.bool:
+-                    plt.imshow(log_image, cmap="gray")
+-                else:
+-                    plt.imshow(log_image, cmap=cmap)
++                # Depth-like map: mask background and stretch over a robust percentile range (see _robust_log_range).
++                lo, hi, valid = _robust_log_range(d2)
++                masked = np.ma.masked_where(~valid.cpu().numpy(), d2.cpu().numpy())
++                cmap_obj = plt.get_cmap(cmap).copy()
++                cmap_obj.set_bad("black")
++                plt.imshow(masked, cmap=cmap_obj, vmin=lo, vmax=hi)
+             plt.colorbar()
+         if titles is not None:
+             plt.title(titles[i])
+@@ -145,42 +247,52 @@ def make_log_figure(
+         return log_images_dict
+ 
+ 
+-def training_report(iteration, l1_loss, testing_iterations, scene, renderFunc, renderArgs):
++def training_report(iteration, l1_loss, testing_iterations, scene, renderFunc, renderArgs, run=None):
+     # Report test and samples of training set
+     if iteration in testing_iterations:
+         torch.cuda.empty_cache()
+-        validation_configs = ({'name': 'test', 'cameras' : scene.getTestCameras()}, 
++        validation_configs = ({'name': 'test', 'cameras' : scene.getTestCameras()},
+                               {'name': 'train', 'cameras' : [scene.getTrainCameras()[idx % len(scene.getTrainCameras())] for idx in range(5, 30, 5)]})
+-        # validation_configs = ({'name': 'test', 'cameras' : scene.getTestCameras()},)        
+ 
+-        for config in validation_configs:
+-            if config['cameras'] and len(config['cameras']) > 0:
+-                l1_test = 0.0
+-                psnr_test = 0.0
+-                ssims = []
+-                lpipss = []
+-                for idx, viewpoint in enumerate(config['cameras']):
+-                    image = torch.clamp(renderFunc(viewpoint, scene.gaussians, *renderArgs)["render"], 0.0, 1.0)
++        try:
++            for config in validation_configs:
++                if config['cameras'] and len(config['cameras']) > 0:
++                    l1_test = 0.0
++                    psnr_test = 0.0
++                    ssims = []
++                    lpipss = []
++                    for idx, viewpoint in enumerate(config['cameras']):
++                        image = torch.clamp(renderFunc(viewpoint, scene.gaussians, *renderArgs)["render"], 0.0, 1.0)
+ 
+-                    gt_image = torch.clamp(viewpoint.original_image.to("cuda"), 0.0, 1.0)
+-                    l1_test += l1_loss(image, gt_image).mean().double()
+-                    psnr_test += psnr(image, gt_image).mean().double()
++                        gt_image = torch.clamp(viewpoint.original_image.to("cuda"), 0.0, 1.0)
++                        l1_test += l1_loss(image, gt_image).mean().double()
++                        psnr_test += psnr(image, gt_image).mean().double()
+ 
+-                    ssims.append(ssim(image, gt_image))
+-                    lpipss.append(lpips(image, gt_image, net_type='vgg'))                    
++                        ssims.append(ssim(image, gt_image))
++                        lpipss.append(lpips(image, gt_image, net_type='vgg'))
+ 
+ 
+-                psnr_test /= len(config['cameras'])
+-                l1_test /= len(config['cameras']) 
++                    psnr_test /= len(config['cameras'])
++                    l1_test /= len(config['cameras'])
+ 
+-                ssims_test=torch.tensor(ssims).mean()
+-                lpipss_test=torch.tensor(lpipss).mean()
++                    ssims_test=torch.tensor(ssims).mean()
++                    lpipss_test=torch.tensor(lpipss).mean()
+ 
+-                print("\n[ITER {}] Evaluating {}: ".format(iteration, config['name']))
+-                print("  SSIM : {:>12.7f}".format(ssims_test.mean(), ".5"))
+-                print("  PSNR : {:>12.7f}".format(psnr_test.mean(), ".5"))
+-                print("  LPIPS : {:>12.7f}".format(lpipss_test.mean(), ".5"))
+-                print("")
++                    print("\n[ITER {}] Evaluating {}: ".format(iteration, config['name']))
++                    print("  SSIM : {:>12.7f}".format(ssims_test.mean(), ".5"))
++                    print("  PSNR : {:>12.7f}".format(psnr_test.mean(), ".5"))
++                    print("  LPIPS : {:>12.7f}".format(lpipss_test.mean(), ".5"))
++                    print("")
++
++                    if run is not None:
++                        run.log({
++                            f"{config['name']}/PSNR":  psnr_test.item(),
++                            f"{config['name']}/SSIM":  ssims_test.item(),
++                            f"{config['name']}/LPIPS": lpipss_test.item(),
++                            f"{config['name']}/L1":    l1_test.item(),
++                        }, step=iteration)
++        except (OSError, urllib.error.URLError) as e:
++            print(f"\n[WARNING] Skipping evaluation at iteration {iteration} (metrics are non-essential; training continues): {e}")
+ 
+         torch.cuda.empty_cache()
+ 
+@@ -215,7 +327,7 @@ def log_training_progress(
+     # Snapping points
+     snapping_mask,
+ ):
+-    WANDB_FOUND = run is not None
++    LOGGING_ENABLED = run is not None
+     
+     # ---Progress bar---
+     ema_loss_for_log = 0.4 * loss.item() + 0.6 * ema_loss_for_log
+@@ -334,12 +446,12 @@ def log_training_progress(
+             ncols=3,
+             figsize=30,
+             show_plot=False,
+-            save_plot=not WANDB_FOUND,
++            save_plot=not LOGGING_ENABLED,
+             save_path=os.path.join(args.model_path, f"iter_{iteration}.png"),
+-            return_log_images=WANDB_FOUND,
++            return_log_images=LOGGING_ENABLED,
+         )
+         
+-        if WANDB_FOUND:
++        if LOGGING_ENABLED:
+             # Log metrics
+             wandb_log_dict = {}
+             for key, value in postfix_dict.items():
+@@ -349,34 +461,31 @@ def log_training_progress(
+                     wandb_log_dict[key] = value
+             run.log(wandb_log_dict, step=iteration)
+             
+-            # Log images
+-            wandb_log_images_dict = {}
++            # Log images: TensorBoard via the Logger; wandb only when a wandb run is attached.
+             for log_img_name, log_img in log_images_dict.items():
+-                wandb_img_to_log = log_img.clone().detach().squeeze()
+-                # If grayscale, scale to 0-1 and apply colormap
+-                if wandb_img_to_log.ndim < 3:
+-                    wandb_img_to_log = (wandb_img_to_log - wandb_img_to_log.min()) / (wandb_img_to_log.max() - wandb_img_to_log.min())
+-                    cmap = plt.get_cmap('Spectral')
+-                    wandb_img_to_log = cmap(wandb_img_to_log)[..., :3]
+-                    wandb_img_to_log = torch.from_numpy(wandb_img_to_log).to(torch.float32)
++                img_to_log = log_img.clone().detach().squeeze()
++                # Grayscale depth-like map: colorize with masked background + robust stretch (see colorize_depth_for_log).
++                if img_to_log.ndim < 3:
++                    img_to_log = colorize_depth_for_log(img_to_log, cmap_name='Spectral')
+                 # If float, scale to 0-255
+-                if wandb_img_to_log.dtype == torch.float32:
+-                    wandb_img_to_log = (wandb_img_to_log.clamp(0., 1.) * 255).to(torch.uint8)
+-                # Convert to wandb image
+-                wandb_img_to_log = wandb_img_to_log.cpu().numpy()
+-                wandb_log_images_dict[log_img_name.replace(str(viewpoint_idx), "")] = wandb.Image(
+-                    wandb_img_to_log, caption=log_img_name
+-                )
+-            run.log(wandb_log_images_dict, step=iteration)
++                if img_to_log.dtype == torch.float32:
++                    img_to_log = (img_to_log.clamp(0., 1.) * 255).to(torch.uint8)
++                img_to_log = img_to_log.cpu().numpy()
++                tb_tag = log_img_name.replace(str(viewpoint_idx), "")
++                run.add_image(tb_tag, img_to_log, step=iteration)
++                if run.wandb_run is not None:
++                    run.wandb_run.log({tb_tag: wandb.Image(img_to_log, caption=log_img_name)}, step=iteration)
+ 
+-    # ---Report---
+-    training_report(iteration, l1_loss, testing_iterations, scene, render_imp, (pipe, background))
++    # ---Save before report so evaluation failures don't prevent checkpointing---
+     if (iteration in saving_iterations):
+         print("\n[ITER {}] Saving Gaussians".format(iteration))
+         scene.save(iteration)
+         if snapping_mask is not None:
+             write_snapping_mask(os.path.join(args.model_path, f"snapping_mask_iter_{iteration}.pt"), snapping_mask)
+ 
++    # ---Report---
++    training_report(iteration, l1_loss, testing_iterations, scene, render_imp, (pipe, background), run=run)
++
+     return (
+         postfix_dict,
+         ema_loss_for_log, 
+@@ -428,7 +537,7 @@ def log_normal_field_training_progress(
+     # Additional arguments
+     testing_iterations:List[int], saving_iterations:List[int], render_imp,
+ ):
+-    WANDB_FOUND = run is not None
++    LOGGING_ENABLED = run is not None
+     
+     # ---Progress bar---
+     ema_loss_for_log = 0.4 * loss.item() + 0.6 * ema_loss_for_log
+@@ -567,12 +676,12 @@ def log_normal_field_training_progress(
+             ncols=3,
+             figsize=30,
+             show_plot=False,
+-            save_plot=not WANDB_FOUND,
++            save_plot=not LOGGING_ENABLED,
+             save_path=os.path.join(args.model_path, f"iter_{iteration}.png"),
+-            return_log_images=WANDB_FOUND,
++            return_log_images=LOGGING_ENABLED,
+         )
+         
+-        if WANDB_FOUND:
++        if LOGGING_ENABLED:
+             # Log metrics
+             wandb_log_dict = {}
+             for key, value in postfix_dict.items():
+@@ -582,32 +691,29 @@ def log_normal_field_training_progress(
+                     wandb_log_dict[key] = value
+             run.log(wandb_log_dict, step=iteration)
+             
+-            # Log images
+-            wandb_log_images_dict = {}
++            # Log images: TensorBoard via the Logger; wandb only when a wandb run is attached.
+             for log_img_name, log_img in log_images_dict.items():
+-                wandb_img_to_log = log_img.clone().detach().squeeze()
+-                # If grayscale, scale to 0-1 and apply colormap
+-                if wandb_img_to_log.ndim < 3:
+-                    wandb_img_to_log = (wandb_img_to_log - wandb_img_to_log.min()) / (wandb_img_to_log.max() - wandb_img_to_log.min())
+-                    cmap = plt.get_cmap('Spectral')
+-                    wandb_img_to_log = cmap(wandb_img_to_log)[..., :3]
+-                    wandb_img_to_log = torch.from_numpy(wandb_img_to_log).to(torch.float32)
++                img_to_log = log_img.clone().detach().squeeze()
++                # Grayscale depth-like map: colorize with masked background + robust stretch (see colorize_depth_for_log).
++                if img_to_log.ndim < 3:
++                    img_to_log = colorize_depth_for_log(img_to_log, cmap_name='Spectral')
+                 # If float, scale to 0-255
+-                if wandb_img_to_log.dtype == torch.float32:
+-                    wandb_img_to_log = (wandb_img_to_log.clamp(0., 1.) * 255).to(torch.uint8)
+-                # Convert to wandb image
+-                wandb_img_to_log = wandb_img_to_log.cpu().numpy()
+-                wandb_log_images_dict[log_img_name.replace(str(viewpoint_idx), "")] = wandb.Image(
+-                    wandb_img_to_log, caption=log_img_name
+-                )
+-            run.log(wandb_log_images_dict, step=iteration)
++                if img_to_log.dtype == torch.float32:
++                    img_to_log = (img_to_log.clamp(0., 1.) * 255).to(torch.uint8)
++                img_to_log = img_to_log.cpu().numpy()
++                tb_tag = log_img_name.replace(str(viewpoint_idx), "")
++                run.add_image(tb_tag, img_to_log, step=iteration)
++                if run.wandb_run is not None:
++                    run.wandb_run.log({tb_tag: wandb.Image(img_to_log, caption=log_img_name)}, step=iteration)
+ 
+-    # ---Report---
+-    training_report(iteration, l1_loss, testing_iterations, scene, render_imp, (pipe, background))
++    # ---Save before report so evaluation failures don't prevent checkpointing---
+     if (iteration in saving_iterations):
+         print("\n[ITER {}] Saving Gaussians".format(iteration))
+         scene.save(iteration)
+ 
++    # ---Report---
++    training_report(iteration, l1_loss, testing_iterations, scene, render_imp, (pipe, background), run=run)
++
+     return (
+         postfix_dict,
+         ema_loss_for_log, 
+diff --git a/gaussian_wrapping/utils/plane_field.py b/gaussian_wrapping/utils/plane_field.py
+new file mode 100644
+index 0000000..da1b3c3
+--- /dev/null
++++ b/gaussian_wrapping/utils/plane_field.py
+@@ -0,0 +1,204 @@
++"""Evaluate the GW field (occupancy / vacancy / grad-log-v normal) on a planar quad and render it.
++
++Self-contained: the field eval (gw_occupancy / gw_vacancy / make_grad_fn) and the plane primitives
++(load_quad / grid_points / query_field / render_plane_panel) needed to visualise a trained static fit.
++Backs the in-training plane logger (utils/log_utils.py).
++
++  occupancy O(x) in [0,1]  (surface = 0.5; vacancy v = 1 - O)
++  normal field grad log v  (3-vector -> direction mapped to RGB)
++  ||grad log v||           (heatmap, log10 by default)
++"""
++import os
++
++import numpy as np
++import torch
++import matplotlib
++matplotlib.use("Agg")
++import matplotlib.pyplot as plt
++
++ISO = 0.5  # surface == 0.5 occupancy level set
++
++
++# --------------------------------------------------------------------------------------------------
++# Field evaluation
++# --------------------------------------------------------------------------------------------------
++def _view_valid(view, points, inside):
++    """Per-view gate: in-frustum, and inside the foreground gt_mask when one exists (else just inside)."""
++    if getattr(view, "gt_mask", None) is None:
++        return inside
++    R = torch.as_tensor(view.R, dtype=points.dtype, device=points.device)
++    T = torch.as_tensor(view.T, dtype=points.dtype, device=points.device)
++    pts2d = (points @ R + T)
++    pts2d = pts2d[:, :2] / pts2d[:, 2:]
++    pts2d = torch.addcmul(
++        pts2d.new_tensor([(view.Cx * 2.0 + 1.0) / view.image_width - 1.0,
++                          (view.Cy * 2.0 + 1.0) / view.image_height - 1.0]),
++        pts2d.new_tensor([view.Fx * 2.0 / view.image_width, view.Fy * 2.0 / view.image_height]),
++        pts2d)
++    m = torch.nn.functional.grid_sample(view.gt_mask[None].cuda(), pts2d[None, None], align_corners=True)
++    return (m.squeeze() > 0.5) & inside
++
++
++@torch.no_grad()
++def gw_occupancy(points, views, gaussians, pipe, kernel_size, chunk_size=2_000_000, return_valid=False):
++    """O(x) in [0,1], surface at 0.5 = min over frustum-valid views of integrate_ours alpha (0 if unseen).
++
++    If return_valid, also return the any_valid (seen by >=1 frustum-valid view) mask.
++    """
++    from gaussian_renderer.ours import integrate_ours
++
++    out, seen = [], []
++    for chunk in torch.chunk(points, points.shape[0] // chunk_size + 1):
++        chunk = chunk.cuda()
++        weight = torch.ones(chunk.shape[0], dtype=torch.float32, device="cuda")
++        any_valid = torch.zeros(chunk.shape[0], dtype=torch.bool, device="cuda")
++        for view in views:
++            ret = integrate_ours(chunk, view, gaussians, pipe, kernel_size)
++            valid = _view_valid(view, chunk, ret["inside"])
++            any_valid |= valid
++            weight = torch.where(valid, torch.minimum(ret["alpha_integrated"], weight), weight)
++        weight[~any_valid] = 0.0
++        out.append(weight)
++        if return_valid:
++            seen.append(any_valid)
++    occ = torch.cat(out)
++    return (occ, torch.cat(seen)) if return_valid else occ
++
++
++@torch.no_grad()
++def gw_vacancy(points, views, gaussians, pipe, kernel_size, chunk_size=2_000_000, return_valid=False):
++    """v(x) = 1 - O(x) in [0,1], surface at 0.5. The vacancy dual of gw_occupancy."""
++    out = gw_occupancy(points, views, gaussians, pipe, kernel_size, chunk_size, return_valid=return_valid)
++    if return_valid:
++        occ, seen = out
++        return 1.0 - occ, seen
++    return 1.0 - out
++
++
++def make_grad_fn(gaussians, k_neighbors=32):
++    """Return grad_fn(points)->(N,3) = grad log v (GW surface normal)."""
++    from utils.primal_adaptive_meshing_utils import GaussianVectorField
++
++    vf = GaussianVectorField(gaussians, nearest_neighbors_type="kdtree")
++    return lambda pts: vf.get_vector_field_quantities(
++        query_points=pts, gaussians=gaussians, k_neighbors=k_neighbors)["normal_field"]
++
++
++# --------------------------------------------------------------------------------------------------
++# Plane primitives
++# --------------------------------------------------------------------------------------------------
++def load_quad(obj_path):
++    """Parse an .obj quad -> 4 (uv, xyz) corners from its single face."""
++    V, VT, face = [], [], None
++    with open(obj_path) as f:
++        for line in f:
++            if line.startswith("v "):
++                V.append([float(x) for x in line.split()[1:4]])
++            elif line.startswith("vt "):
++                VT.append([float(x) for x in line.split()[1:3]])
++            elif line.startswith("f ") and face is None:
++                face = line.split()[1:]
++    assert face is not None and len(face) == 4, "expected a single quad face"
++    corners = {}
++    for tok in face:
++        p = tok.split("/")
++        uv = VT[int(p[1]) - 1] if len(p) > 1 and p[1] else None
++        assert uv is not None, "the quad face needs texture coords (vt) to orient the grid"
++        corners[(int(round(uv[0])), int(round(uv[1])))] = np.asarray(V[int(p[0]) - 1], dtype=np.float64)
++    assert set(corners) == {(0, 0), (1, 0), (0, 1), (1, 1)}, "expected uv corners at the 4 unit-square corners"
++    return corners
++
++
++def grid_points(corners, res):
++    """Bilinear res x res grid of 3D points over the quad. Rows = v (uv.y), cols = u (uv.x)."""
++    P00, P10, P01, P11 = corners[(0, 0)], corners[(1, 0)], corners[(0, 1)], corners[(1, 1)]
++    u = np.linspace(0.0, 1.0, res)
++    U, Vv = np.meshgrid(u, u)                                  # (res,res): U=col=u, Vv=row=v
++    U, Vv = U[..., None], Vv[..., None]
++    pts = (1 - U) * (1 - Vv) * P00 + U * (1 - Vv) * P10 + (1 - U) * Vv * P01 + U * Vv * P11
++    return pts.reshape(-1, 3).astype(np.float32)
++
++
++@torch.no_grad()
++def query_field(points, views, gaussians, pipe, ks, k_neighbors, chunk=500_000):
++    """Per-point occupancy, seen-mask, and normal field grad log v (chunked)."""
++    grad_fn = make_grad_fn(gaussians, k_neighbors)
++    occ, seen, grad = [], [], []
++    for c in torch.split(torch.from_numpy(points), chunk):
++        c = c.cuda()
++        o, s = gw_occupancy(c, views, gaussians, pipe, ks, return_valid=True)
++        g = grad_fn(c)
++        occ.append(o.detach().cpu()); seen.append(s.detach().cpu()); grad.append(g.detach().cpu())
++        del c, o, s, g
++        torch.cuda.empty_cache()                              # free per-chunk GPU tensors (OOM safety at high res)
++    return torch.cat(occ).numpy(), torch.cat(seen).numpy(), torch.cat(grad).numpy()
++
++
++def _cmap_rgb(scalar01, cmap):
++    """Map a (res,res) array in [0,1] (NaN allowed) to a uint8 RGB image; NaN -> dark gray."""
++    out = matplotlib.colormaps[cmap](np.nan_to_num(scalar01, nan=0.0))[..., :3]
++    out[np.isnan(scalar01)] = 0.15
++    return (out * 255).astype(np.uint8)
++
++
++def render_plane_panel(occ, seen, grad, corners, res, title_tag, norm_log=True, field_eps=1e-4,
++                       save_path=None, dpi=130):
++    """3-panel GW-field figure on the plane -> uint8 HWC RGB array.
++
++    occ/seen are (res*res,), grad is (res*res,3) from query_field; corners from load_quad.
++    Panels: occupancy turbo + O=0.5 contour | normal-field direction RGB | ||grad log v|| (log10).
++    """
++    R = res
++    occ_img = occ.reshape(R, R)
++    seen_img = seen.reshape(R, R)
++    norm = np.linalg.norm(grad, axis=-1)
++    norm_img = norm.reshape(R, R)
++    unit = grad / np.maximum(norm, field_eps)[:, None]        # unit normal; tiny-norm pixels greyed
++    rgb_dir = (0.5 * (unit + 1.0)).reshape(R, R, 3)           # direction -> [0,1] per channel
++    rgb_dir[(norm < field_eps).reshape(R, R)] = 0.5           # field-free -> neutral gray
++
++    occ_show = np.where(seen_img, occ_img, np.nan)            # mark unseen distinctly
++    logn = np.log10(np.clip(norm_img, 1e-12, None)) if norm_log else norm_img
++    vmask = seen_img if seen_img.any() else np.ones_like(seen_img)
++    lo, hi = np.nanpercentile(np.where(vmask, logn, np.nan), [2, 98])     # range over SEEN pixels only
++
++    names = ["x", "y", "z"]
++    P00, P10, P01 = corners[(0, 0)], corners[(1, 0)], corners[(0, 1)]
++    ca = int(np.argmax(np.abs(P10 - P00)))                    # column (u) world axis
++    ra = int(np.argmax(np.abs(P01 - P00)))                    # row (v) world axis
++    ext = [P00[ca], P10[ca], P01[ra], P00[ra]]               # [left,right,bottom,top] for origin='upper'
++
++    fig, ax = plt.subplots(1, 3, figsize=(18, 6))
++    im0 = ax[0].imshow(occ_show, extent=ext, origin="upper", cmap="turbo", vmin=0, vmax=1)
++    ax[0].contour(occ_img, levels=[ISO], extent=ext, origin="upper", colors="white", linewidths=1.5)
++    ax[0].set_title("occupancy O(x)  (surface O=0.5)"); fig.colorbar(im0, ax=ax[0], fraction=0.046)
++    ax[1].imshow(rgb_dir, extent=ext, origin="upper")
++    ax[1].set_title("normal field  grad v  (R,G,B = x,y,z dir)")
++    im2 = ax[2].imshow(logn, extent=ext, origin="upper", cmap="viridis", vmin=lo, vmax=hi)
++    ax[2].set_title("||grad v||  (log10)" if norm_log else "||grad v||")
++    fig.colorbar(im2, ax=ax[2], fraction=0.046)
++    for a in ax:
++        a.set_xlabel(f"world {names[ca]}"); a.set_ylabel(f"world {names[ra]}")
++    fig.suptitle(f"GW field on the plane ({title_tag}, {R}x{R})", fontsize=14)
++    fig.tight_layout()
++    if save_path is not None:
++        fig.savefig(save_path, dpi=dpi, bbox_inches="tight")
++    fig.canvas.draw()
++    panel = np.asarray(fig.canvas.buffer_rgba())[..., :3].copy()   # fixed-size RGB frame
++    plt.close(fig)
++    return panel
++
++
++def _self_test():
++    """CPU: the grid hits the quad corners and stays planar (no GPU/data)."""
++    corners = {(0, 0): np.array([0., 9., 0.]), (1, 0): np.array([2., 9., 0.]),
++               (0, 1): np.array([0., 9., 2.]), (1, 1): np.array([2., 9., 2.])}
++    g = grid_points(corners, 5).reshape(5, 5, 3)
++    assert np.allclose(g[0, 0], [0, 9, 0]) and np.allclose(g[0, -1], [2, 9, 0])
++    assert np.allclose(g[-1, 0], [0, 9, 2]) and np.allclose(g[-1, -1], [2, 9, 2])
++    assert np.allclose(g[..., 1], 9.0)                        # stays on the y=9 plane
++    print("[plane_field] self-test PASS")
++
++
++if __name__ == "__main__":
++    _self_test()
+diff --git a/gaussian_wrapping/utils/primal_adaptive_meshing_utils.py b/gaussian_wrapping/utils/primal_adaptive_meshing_utils.py
+index f2c4165..69d583e 100644
+--- a/gaussian_wrapping/utils/primal_adaptive_meshing_utils.py
++++ b/gaussian_wrapping/utils/primal_adaptive_meshing_utils.py
+@@ -395,7 +395,7 @@ def sample_mesh_proportional_to_camera(mesh, cameras, num_points, face_probs=Non
+ Plotting functions
+ '''
+ 
+-def plot_histogram(occupancy_values: torch.Tensor, filename: str, title: str, delta: float = 0.05):
++def plot_histogram(occupancy_values: torch.Tensor, filename: str, title: str, delta: float = 0.05, iso_value: float = 0.5):
+     """
+     Plots and saves a professional and beautiful histogram of occupancy values,
+     zoomed into the region [0.5 - delta, 0.5 + delta], and sets the y-axis maximum to n_points.
+@@ -412,8 +412,8 @@ def plot_histogram(occupancy_values: torch.Tensor, filename: str, title: str, de
+     occupancy_values = occupancy_values.flatten()
+ 
+     # Zoom in: select occupancy values in [0.5 - delta, 0.5 + delta]
+-    lower = 0.5 - delta
+-    upper = 0.5 + delta
++    lower = iso_value - delta
++    upper = iso_value + delta
+     occupancy_values_zoomed = occupancy_values[(occupancy_values >= lower) & (occupancy_values <= upper)]
+ 
+     # Ensure output directory exists
+diff --git a/gaussian_wrapping/utils/rasterizer_requirements.py b/gaussian_wrapping/utils/rasterizer_requirements.py
+new file mode 100644
+index 0000000..cf67737
+--- /dev/null
++++ b/gaussian_wrapping/utils/rasterizer_requirements.py
+@@ -0,0 +1,33 @@
++"""Rasterizer requirement for the ours_stochastic-only regularizers.
++
++Iso-consistency and transmittance-prune are computed by the ours_stochastic module
++(render_ours_stochastic / accumulate_surface_score), independent of the main render(). When
++either is enabled we require --rasterizer ours_stochastic so the WHOLE pipeline (photometric +
++densification + these regularizers + the extracted surface) lives on one field, instead of
++silently mixing rasterizers (the previous behaviour was a soft [WARN] that was easy to ignore).
++
++`--rasterizer ours` is accepted too: the static recipe of Dynamic Shells (its static-scene
++benchmark) trains with GW's published `--rasterizer ours` main render and computes these terms
++through ours_stochastic internally; the Panoptic frame-0 fit with that recipe must run the same configuration.
++"""
++
++# (args attribute, CLI flag) pairs that are computed via ours_stochastic and therefore require it
++OURS_STOCHASTIC_REQUIRED = (
++    ("isosurface_consistency", "--isosurface_consistency"),
++    ("transmittance_prune", "--transmittance_prune"),
++)
++
++
++ALLOWED = ("ours_stochastic", "ours")
++
++
++def validate_rasterizer_requirements(args):
++    """Raise ValueError if an ours_stochastic-only regularizer is enabled without
++    --rasterizer ours_stochastic. No-op otherwise."""
++    rasterizer = getattr(args, "rasterizer", None)
++    for flag, cli in OURS_STOCHASTIC_REQUIRED:
++        if getattr(args, flag, False) and rasterizer not in ALLOWED:
++            raise ValueError(
++                f"{cli} is computed via the ours_stochastic rasterizer; it requires "
++                f"--rasterizer ours_stochastic or ours (got --rasterizer {rasterizer})."
++            )

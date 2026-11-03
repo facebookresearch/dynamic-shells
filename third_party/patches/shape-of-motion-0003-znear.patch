@@ -1,0 +1,12 @@
+diff --git a/flow3d/normal_utils.py b/flow3d/normal_utils.py
+index d222a95..f0d987d 100644
+--- a/flow3d/normal_utils.py
++++ b/flow3d/normal_utils.py
+@@ -97,6 +97,7 @@ def depth_to_normal(depths, camtoworlds, Ks, near_plane, far_plane):
+ 
+ 
+ def _getProjectionMatrix(znear, zfar, fovX, fovY, device="cuda"):
++    znear = max(znear, 1e-6)
+     tanHalfFovY = math.tan((fovY / 2))
+     tanHalfFovX = math.tan((fovX / 2))
+ 

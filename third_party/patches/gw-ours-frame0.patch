@@ -1,0 +1,392 @@
+Gaussian Wrapping's `_ours` rasterizer as the frame-0 training renders with it (`--rasterizer ours`), a patch on
+`submodules/diff-gaussian-rasterization_ours` (github.com/diego1401/GaussianWrapping @ f443b28; Inria/MPII
+Gaussian-Splatting License): the depth sampling range around the initial depth becomes a setting (`sample_range`;
+0 keeps the compiled SAMPLE_RANGE).
+scripts/install.sh applies it to a copy in .build/gw-frame0-ours/ (package `diff_gaussian_rasterization_ours`).
+
+diff --git a/cuda_rasterizer/rasterizer.h b/cuda_rasterizer/rasterizer.h
+index 27aa836..86edd45 100755
+--- a/cuda_rasterizer/rasterizer.h
++++ b/cuda_rasterizer/rasterizer.h
+@@ -52,6 +52,7 @@ public:
+         const float tan_fovy,
+         const float kernel_size,
+         const bool prefiltered,
++        float sample_range,
+         float* out_color,
+         float* out_mdepth,
+         float* out_alpha,
+@@ -161,6 +162,7 @@ public:
+         const float tan_fovy,
+         const float kernel_size,
+         const bool prefiltered,
++        float sample_range,
+         float* out_depth,
+         float* out_sdf,
+         bool* inside,
+@@ -190,6 +192,7 @@ public:
+         const float tan_fovy,
+         const float kernel_size,
+         const bool prefiltered,
++        float sample_range,
+         float* output,
+         bool* inside,
+         bool debug = false);
+diff --git a/cuda_rasterizer/rasterizer_impl.cu b/cuda_rasterizer/rasterizer_impl.cu
+index d3c562b..d63fefc 100755
+--- a/cuda_rasterizer/rasterizer_impl.cu
++++ b/cuda_rasterizer/rasterizer_impl.cu
+@@ -308,6 +308,7 @@ int CudaRasterizer::Rasterizer::forward(
+     const float tan_fovy,
+     const float kernel_size,
+     const bool prefiltered,
++    float sample_range,
+     float* out_color,
+     float* out_mdepth,
+     float* out_alpha,
+@@ -442,7 +443,8 @@ int CudaRasterizer::Rasterizer::forward(
+                    out_normal,
+                    out_mdepth,
+                    imgState.normal_length,
+-                   require_depth),
++                   require_depth,
++                   sample_range),
+                debug);
+     return num_rendered;
+ }
+@@ -838,6 +840,7 @@ int CudaRasterizer::Rasterizer::evaluateSDF(
+     const float tan_fovy,
+     const float kernel_size,
+     const bool prefiltered,
++    float sample_range,
+     float* out_depth,
+     float* out_sdf,
+     bool* inside,
+@@ -1033,7 +1036,8 @@ int CudaRasterizer::Rasterizer::evaluateSDF(
+                    geomState.normals,
+                    out_depth,
+                    out_sdf,
+-                   inside),
++                   inside,
++                   sample_range),
+                debug)
+ 
+     return num_rendered;
+@@ -1062,6 +1066,7 @@ int3 CudaRasterizer::Rasterizer::sampleDepth(
+     const float tan_fovy,
+     const float kernel_size,
+     const bool prefiltered,
++    float sample_range,
+     float* output,
+     bool* inside,
+     bool debug) {
+@@ -1254,7 +1259,8 @@ int3 CudaRasterizer::Rasterizer::sampleDepth(
+                    pointState.median_depth,
+                    duplicated_tile_state.max_contributor,
+                    (float3*)output,
+-                   inside),
++                   inside,
++                   sample_range),
+                debug)
+ 
+     return {num_rendered, num_evaluation, num_duplicated_tiles};
+diff --git a/cuda_rasterizer/render_forward.cu b/cuda_rasterizer/render_forward.cu
+index 717914d..8ea529a 100755
+--- a/cuda_rasterizer/render_forward.cu
++++ b/cuda_rasterizer/render_forward.cu
+@@ -408,7 +408,8 @@ __global__ void __launch_bounds__(BLOCK_X* BLOCK_Y)
+         float* __restrict__ out_alpha,
+         float* __restrict__ out_normal,
+         float* __restrict__ out_mdepth,
+-        float* __restrict__ normal_length) {
++        float* __restrict__ normal_length,
++        const float sample_range) {
+     // Identify current tile and associated min/max pixel range.
+     auto block                 = cg::this_thread_block();
+     uint32_t horizontal_blocks = (W + BLOCK_X - 1) / BLOCK_X;
+@@ -559,8 +560,9 @@ __global__ void __launch_bounds__(BLOCK_X* BLOCK_Y)
+ #if defined(MEAN_DEPTH_INIT)
+         mDepthinit = mDepthinit / (1.f - T);
+ #endif
+-        float depth_min = fmaxf(mDepthinit - SAMPLE_RANGE, 0.f);
+-        float depth_max = fmaxf(mDepthinit + SAMPLE_RANGE, 0.f);
++        const float sr  = sample_range > 0.f ? sample_range : SAMPLE_RANGE;
++        float depth_min = fmaxf(mDepthinit - sr, 0.f);
++        float depth_max = fmaxf(mDepthinit + sr, 0.f);
+         bool in_range   = T <= MIN_TRANSMITTANCE;
+ 
+         auto iter = [&] __device__(auto first_const) {
+@@ -690,13 +692,14 @@ void FORWARD::render(
+     float* out_normal,
+     float* out_mdepth,
+     float* normal_length,
+-    bool require_depth) {
++    bool require_depth,
++    float sample_range) {
+ #define RENDER_CUDA_CALL(template_depth)                                                \
+     renderCUDA<NUM_CHANNELS, template_depth, SPLIT, SPLIT_ITERATIONS><<<grid, block>>>( \
+         ranges, point_list, W, H, means2D, conic_opacity, colors,                       \
+         ray_planes, normals, focal_x, focal_y,                                          \
+         n_contrib, max_contributor, bg_color, out_color, out_alpha,                     \
+-        out_normal, out_mdepth, normal_length)
++        out_normal, out_mdepth, normal_length, sample_range)
+ 
+     if (require_depth)
+         RENDER_CUDA_CALL(true);
+diff --git a/cuda_rasterizer/render_forward.h b/cuda_rasterizer/render_forward.h
+index 8c89e37..8b03641 100755
+--- a/cuda_rasterizer/render_forward.h
++++ b/cuda_rasterizer/render_forward.h
+@@ -74,7 +74,8 @@ void render(
+     float* out_normal,
+     float* out_mdepth,
+     float* normal_length,
+-    bool require_depth);
++    bool require_depth,
++    float sample_range);
+ } // namespace FORWARD
+ 
+ #endif
+\ No newline at end of file
+diff --git a/cuda_rasterizer/sample_forward.cu b/cuda_rasterizer/sample_forward.cu
+index 6e64322..9480e02 100644
+--- a/cuda_rasterizer/sample_forward.cu
++++ b/cuda_rasterizer/sample_forward.cu
+@@ -186,7 +186,8 @@ __global__ void __launch_bounds__(BLOCK_SIZE)
+         const float3* __restrict__ normals,
+         float* __restrict__ median_depth,
+         float* __restrict__ output,
+-        bool* __restrict__ inside_output) {
++        bool* __restrict__ inside_output,
++        const float sample_range) {
+     auto block                 = cg::this_thread_block();
+     const uint32_t block_id    = block.group_index().x;
+     const int tile_id          = tile_ids[block_id];
+@@ -307,6 +308,7 @@ __global__ void __launch_bounds__(BLOCK_SIZE)
+ 
+     const uint32_t max_contributor = s_block_max;
+ 
++    const float sr = sample_range > 0.f ? sample_range : SAMPLE_RANGE;
+     float depth_min[SAMPLES_PRE_ROUND];
+     float depth_max[SAMPLES_PRE_ROUND];
+     for (int p = 0; p < point_num_round; p++) {
+@@ -315,8 +317,8 @@ __global__ void __launch_bounds__(BLOCK_SIZE)
+ #else
+         float mDepthinit = Depth[p];
+ #endif
+-        depth_min[p] = fmaxf(mDepthinit - SAMPLE_RANGE * 2.f, 0.f);
+-        depth_max[p] = fmaxf(mDepthinit + SAMPLE_RANGE * 2.f, 0.f);
++        depth_min[p] = fmaxf(mDepthinit - sr * 2.f, 0.f);
++        depth_max[p] = fmaxf(mDepthinit + sr * 2.f, 0.f);
+     }
+     float T_p[SAMPLES_PRE_ROUND][SPLIT + 1];
+     bool inside_range[SAMPLES_PRE_ROUND] = {false};
+@@ -445,7 +447,8 @@ __global__ void __launch_bounds__(BLOCK_SIZE)
+         float* __restrict__ median_depth,
+         uint32_t* __restrict__ out_max_contributor,
+         float3* __restrict__ output,
+-        bool* __restrict__ inside_output) {
++        bool* __restrict__ inside_output,
++        const float sample_range) {
+     auto block                 = cg::this_thread_block();
+     const uint32_t block_id    = block.group_index().x;
+     const int tile_id          = tile_ids[block_id];
+@@ -570,6 +573,7 @@ __global__ void __launch_bounds__(BLOCK_SIZE)
+ 
+     const uint32_t max_contributor = s_block_max;
+ 
++    const float sr = sample_range > 0.f ? sample_range : SAMPLE_RANGE;
+     float depth_min[SAMPLES_PRE_ROUND];
+     float depth_max[SAMPLES_PRE_ROUND];
+     for (int p = 0; p < point_num_round; p++) {
+@@ -578,8 +582,8 @@ __global__ void __launch_bounds__(BLOCK_SIZE)
+ #else
+         float mDepthinit = Depth[p];
+ #endif
+-        depth_min[p] = fmaxf(mDepthinit - SAMPLE_RANGE, 0.f);
+-        depth_max[p] = fmaxf(mDepthinit + SAMPLE_RANGE, 0.f);
++        depth_min[p] = fmaxf(mDepthinit - sr, 0.f);
++        depth_max[p] = fmaxf(mDepthinit + sr, 0.f);
+     }
+     float T_p[SAMPLES_PRE_ROUND][SPLIT + 1];
+     bool inside_range[SAMPLES_PRE_ROUND] = {false};
+@@ -783,7 +787,8 @@ void FORWARD::evaluateSDF(
+     const float3* normals,
+     float* median_depth,
+     float* output,
+-    bool* inside_output) {
++    bool* inside_output,
++    float sample_range) {
+     if (num_duplicated_tiles == 0)
+         return;
+     evaluateSDFCUDA<SAMPLE_BATCH_SIZE, SPLIT, SPLIT_ITERATIONS + 1><<<num_duplicated_tiles, BLOCK_SIZE>>>(
+@@ -803,7 +808,8 @@ void FORWARD::evaluateSDF(
+         normals,
+         median_depth,
+         output,
+-        inside_output);
++        inside_output,
++        sample_range);
+ }
+ 
+ void FORWARD::sampleDepth(
+@@ -825,7 +831,8 @@ void FORWARD::sampleDepth(
+     float* median_depth,
+     uint32_t* max_contributor,
+     float3* output,
+-    bool* inside) {
++    bool* inside,
++    float sample_range) {
+     if (num_duplicated_tiles == 0)
+         return;
+     sampleDepthCUDA<SAMPLE_BATCH_SIZE, SPLIT, SPLIT_ITERATIONS><<<num_duplicated_tiles, BLOCK_SIZE>>>(
+@@ -846,5 +853,6 @@ void FORWARD::sampleDepth(
+         median_depth,
+         max_contributor,
+         output,
+-        inside);
++        inside,
++        sample_range);
+ }
+\ No newline at end of file
+diff --git a/cuda_rasterizer/sample_forward.h b/cuda_rasterizer/sample_forward.h
+index fa2ea29..0dc7a56 100644
+--- a/cuda_rasterizer/sample_forward.h
++++ b/cuda_rasterizer/sample_forward.h
+@@ -43,7 +43,8 @@ void evaluateSDF(
+     const float3* normals,
+     float* median_depth,
+     float* output,
+-    bool* inside_output);
++    bool* inside_output,
++    float sample_range);
+ 
+ void evaluateTransmittance(
+     const int num_duplicated_tiles,
+@@ -83,7 +84,8 @@ void sampleDepth(
+     float* median_depth,
+     uint32_t* max_contributor,
+     float3* output,
+-    bool* inside);
++    bool* inside,
++    float sample_range);
+ } // namespace FORWARD
+ 
+ #endif
+\ No newline at end of file
+diff --git a/diff_gaussian_rasterization_ours/__init__.py b/diff_gaussian_rasterization_ours/__init__.py
+index 5091142..ebf7477 100755
+--- a/diff_gaussian_rasterization_ours/__init__.py
++++ b/diff_gaussian_rasterization_ours/__init__.py
+@@ -93,6 +93,7 @@ class _RasterizeGaussians(torch.autograd.Function):
+             raster_settings.image_width,
+             raster_settings.campos,
+             raster_settings.prefiltered,
++            raster_settings.sample_range,
+             raster_settings.require_depth,
+             raster_settings.debug,
+         )
+@@ -267,6 +268,7 @@ class GaussianRasterizationSettings(NamedTuple):
+     prefiltered: bool
+     require_depth: bool
+     debug: bool
++    sample_range: float = 0.0
+ 
+ 
+ class GaussianRasterizer(nn.Module):
+@@ -450,6 +452,7 @@ class GaussianRasterizer(nn.Module):
+             raster_settings.image_width,
+             raster_settings.campos,
+             raster_settings.prefiltered,
++            raster_settings.sample_range,
+             raster_settings.debug,
+         )
+ 
+@@ -515,6 +518,7 @@ class _SampleDepth(torch.autograd.Function):
+             raster_settings.image_width,
+             raster_settings.campos,
+             raster_settings.prefiltered,
++            raster_settings.sample_range,
+             raster_settings.debug,
+         )
+ 
+diff --git a/rasterize_points.cu b/rasterize_points.cu
+index 86a4cbf..9a264c4 100755
+--- a/rasterize_points.cu
++++ b/rasterize_points.cu
+@@ -61,6 +61,7 @@ RasterizeGaussiansCUDA(
+     const int image_width,
+     const torch::Tensor& campos,
+     const bool prefiltered,
++    const float sample_range,
+     const bool require_depth,
+     const bool debug) {
+     if (means3D.ndimension() != 2 || means3D.size(1) != 3) {
+@@ -127,6 +128,7 @@ RasterizeGaussiansCUDA(
+             tan_fovy,
+             kernel_size,
+             prefiltered,
++            sample_range,
+             out_color.contiguous().data_ptr<float>(),
+             out_mdepth.contiguous().data_ptr<float>(),
+             out_alpha.contiguous().data_ptr<float>(),
+@@ -384,6 +386,7 @@ evaluateSDFfromSingleView(
+     const int image_width,
+     const torch::Tensor& campos,
+     const bool prefiltered,
++    const float sample_range,
+     const bool debug) {
+     if (means3D.ndimension() != 2 || means3D.size(1) != 3) {
+         AT_ERROR("means3D must have dimensions (num_points, 3)");
+@@ -447,6 +450,7 @@ evaluateSDFfromSingleView(
+             tan_fovy,
+             kernel_size,
+             prefiltered,
++            sample_range,
+             out_depth.contiguous().data_ptr<float>(),
+             out_sdf.contiguous().data_ptr<float>(),
+             inside.contiguous().data_ptr<bool>(),
+@@ -474,6 +478,7 @@ SampleRasterizedDepthCUDA(
+     const int image_width,
+     const torch::Tensor& campos,
+     const bool prefiltered,
++    const float sample_range,
+     const bool debug) {
+     if (means3D.ndimension() != 2 || means3D.size(1) != 3) {
+         AT_ERROR("means3D must have dimensions (num_points, 3)");
+@@ -538,6 +543,7 @@ SampleRasterizedDepthCUDA(
+             tan_fovy,
+             kernel_size,
+             prefiltered,
++            sample_range,
+             output.contiguous().data_ptr<float>(),
+             inside.contiguous().data_ptr<bool>(),
+             debug);
+diff --git a/rasterize_points.h b/rasterize_points.h
+index a3aa89e..7ce82c2 100755
+--- a/rasterize_points.h
++++ b/rasterize_points.h
+@@ -40,6 +40,7 @@ RasterizeGaussiansCUDA(
+     const int image_width,
+     const torch::Tensor& campos,
+     const bool prefiltered,
++    const float sample_range,
+     const bool require_depth,
+     const bool debug);
+ 
+@@ -126,6 +127,7 @@ evaluateSDFfromSingleView(
+     const int image_width,
+     const torch::Tensor& campos,
+     const bool prefiltered,
++    const float sample_range,
+     const bool debug);
+ 
+ std::tuple<int, int, int, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+@@ -146,6 +148,7 @@ SampleRasterizedDepthCUDA(
+     const int image_width,
+     const torch::Tensor& campos,
+     const bool prefiltered,
++    const float sample_range,
+     const bool debug);
+ 
+ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>

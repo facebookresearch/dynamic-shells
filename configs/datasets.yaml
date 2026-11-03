@@ -1,0 +1,85 @@
+# The datasets: where each scene's data lives, which upstream fits it, its seeds and evaluation protocol, and a smoke
+# subset. A relative `root` is under the data root (`$DS_DATA`, default `data/` in this repo; `docs/data.md` has the
+# layout); `scripts.train --dataset X --scene S` reads `root/S` (`--data-dir` for any other scene).
+# Per dataset: `upstreams` ([0] fits it), `root`, `scenes` (strings), `seeds`, `data_flags` (flags for this data: the
+# upstream's and any of the method's that differ for it; they override the recipe; flags on the command line override
+# them), optional `scene_flags` {SCENE: [FLAG, ...]} (one scene's own, over `data_flags`), `protocol`
+# (the evaluation's), `smoke` {scenes, seeds, schedule} (a short run of those scenes with `schedule`, qualified names
+# such as `som.epochs`); Panoptic also `held_out` (the test cameras). `subsets`
+# name scene groups: quick checks (`fast`, `quick`) and MOVi-F's `paper`, the main table's Kubric scenes.
+
+iphone:  # the DyCheck iPhone captures, in Shape of Motion's layout
+  upstreams: [som]
+  root: iphone
+  scenes: [apple, backpack, block, creeper, handwavy, haru-sit, mochi-high-five, paper-windmill, pillow, spin,
+           sriracha-tree, teddy]
+  seeds: [42]
+  data_flags: []
+  protocol: som-iphone
+  smoke: {scenes: [spin], seeds: [42], schedule: {som.epochs: 30}}
+  subsets: {fast: {scenes: [mochi-high-five]}}
+nvidia:  # NVIDIA Dynamic Scenes, in Shape of Motion's layout
+  upstreams: [som]
+  root: nvidia
+  scenes: [Skating, Balloon1, Balloon2, Jumping, Playground, Truck, Umbrella]
+  seeds: [42]
+  data_flags: []
+  protocol: som-nvidia
+  smoke: {scenes: [Truck], seeds: [42], schedule: {som.epochs: 100}}
+  subsets: {fast: {scenes: [Jumping, Skating]}}
+panoptic:  # CMU Panoptic in Dynamic 3D Gaussians' layout: 150 frames, 27 training and 4 held-out cameras
+  upstreams: [d3dgs]
+  root: panoptic
+  scenes: [basketball, boxes, football, juggle, softball, tennis]
+  seeds: [42]
+  data_flags: []
+  protocol: d3dgs-heldout
+  held_out: [0, 10, 15, 30]
+  smoke: {scenes: [basketball], seeds: [42], schedule: {d3dgs.frames: 20}}
+  subsets:
+    fast: {scenes: [juggle, boxes]}
+    quick: {scenes: [basketball], schedule: {d3dgs.frames: 20}}
+# Kubric MOVi-F: two datasets on the same 147 scenes, differing in the depth input. Scene names are strings: keep the
+# quotes (unquoted 3626 is an int in YAML). root/<scene>/ is Shape of Motion's iPhone layout plus movif.json
+# (`som_wrapper/movif.py`), whose `v1` names the ground truth (movif-bench/v1: scenes/<s>/{scene.npz,cams.npz,
+# depth_z.npy}, gt/<s>/{queries,gt}.npz).
+movif:   # Depth Anything v1 disparity, BootsTAPIR 2D tracks, ground-truth cameras
+  upstreams: [som]
+  root: movif/depth_da1
+  scenes: &movif_scenes [
+    "3626", "1782", "3881", "2344", "3782", "5916", "1924", "5025", "1143", "4203", "2854", "1179", "813",
+    "346", "5702", "2329", "3457", "1580", "428", "5398", "706", "5748", "2580", "1301", "1215", "1776", "1450",
+    "5099", "3350", "1691", "3917", "1056", "1895", "5419", "1441", "2064", "2549", "4417", "335", "2836",
+    "3703", "5545", "2509", "2759", "2515", "4704", "2624", "3207", "351", "4593", "1697", "3471", "5850",
+    "3540", "1773", "1539", "179", "5042", "5722", "1722", "562", "4006", "621", "5701", "33", "1505", "4611",
+    "4771", "2823", "4867", "2225", "4458", "450", "861", "5191", "5750", "1350", "4113", "578", "3150", "655",
+    "5372", "1952", "331", "4495", "2349", "5095", "4394", "3049", "3424", "1973", "1425", "5171", "619",
+    "4548", "1029", "134", "2425", "3836", "1877", "1913", "3765", "555", "5387", "3612", "3853", "342", "42",
+    "4983", "3599", "5358", "1169", "2841", "3793", "4099", "1418", "4455", "2374", "5731", "2411", "5853",
+    "3189", "3495", "3300", "3840", "3982", "2334", "76", "2139", "2708", "2146", "2782", "3190", "5137",
+    "5317", "1115", "1918", "3125", "1184", "5603", "5937", "649", "2855", "4045", "580", "5061", "5038"]
+  seeds: [42]
+  # Kubric's short schedule (1,800 steps): the mesh's re-tetrahedralization and re-anchoring every 250 steps, not 500
+  data_flags: [--data.camera-type, original, --milo.rebuild-every, 250, --milo.reanchor-every, 250]
+  protocol: movif-tracks
+  smoke: {scenes: ["3457", "4593"], seeds: [42], schedule: {}}
+  subsets:
+    # the main table's Kubric scenes: exactly the 56 of configs/protocols/paper/kubric56.json
+    paper: {scenes: &kubric56 [
+      "42", "76", "134", "346", "428", "555", "578", "621", "706", "1169", "1179", "1301", "1441", "1539", "1580",
+      "1691", "1697", "1924", "2334", "2425", "2549", "2580", "2836", "3125", "3150", "3189", "3300", "3457", "3495",
+      "3612", "3765", "3782", "3793", "3836", "3840", "3853", "3881", "4113", "4203", "4394", "4458", "4495", "4593",
+      "4704", "4867", "4983", "5038", "5061", "5137", "5317", "5419", "5545", "5702", "5722", "5850", "5916"]}
+movif_gtd:   # the same with ground-truth disparity (1/z)
+  upstreams: [som]
+  root: movif/depth_gt
+  scenes: *movif_scenes
+  seeds: [42]
+  # Kubric's short schedule (1,800 steps): the mesh's re-tetrahedralization and re-anchoring every 250 steps, not 500
+  data_flags: [--data.camera-type, original, --milo.rebuild-every, 250, --milo.reanchor-every, 250]
+  protocol: movif-tracks
+  smoke: {scenes: ["5025", "562"], seeds: [42], schedule: {}}
+  subsets:
+    fast: {scenes: ["5025", "2855", "3190", "562", "1913", "1722", "1924"]}
+    quick: {scenes: ["5025", "562"]}
+    paper: {scenes: *kubric56}

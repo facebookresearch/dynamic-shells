@@ -1,0 +1,17 @@
+diff --git a/nvdiffrast/common/common.h b/nvdiffrast/common/common.h
+--- a/nvdiffrast/common/common.h
++++ b/nvdiffrast/common/common.h
+@@ -195,7 +195,12 @@ static __device__ __forceinline__ float triidx_to_float(int x)   { if (x <= 0x01
+ //------------------------------------------------------------------------
+ // Coalesced atomics. These are all done via macros.
+
+-#if __CUDA_ARCH__ >= 700 // Warp match instruction __match_any_sync() is only available on compute capability 7.x and higher
++// LOCAL PATCH (not upstream): -DNVDR_NO_COALESCED_ATOMICS forces the plain-atomicAdd path.
++// The coalesced path below has no __syncwarp() between the leader zeroing the shared slot, the
++// lanes adding into it, and the leader reading it back; it relies on pre-Volta lockstep warps.
++// On sm_120 / CUDA 12.9 the leader runs the whole sequence before the other lanes add, so only
++// one lane per warp survives and every gradient comes out ~32x too small.
++#if (__CUDA_ARCH__ >= 700) && !defined(NVDR_NO_COALESCED_ATOMICS) // Warp match instruction __match_any_sync() is only available on compute capability 7.x and higher
+
+ #define CA_TEMP       _ca_temp
+ #define CA_TEMP_PARAM float* CA_TEMP

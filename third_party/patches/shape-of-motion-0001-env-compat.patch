@@ -1,0 +1,75 @@
+diff --git a/flow3d/init_utils.py b/flow3d/init_utils.py
+index 9790b36..82ae549 100644
+--- a/flow3d/init_utils.py
++++ b/flow3d/init_utils.py
+@@ -1,7 +1,6 @@
+ import time
+ from typing import Literal
+ 
+-import cupy as cp
+ import imageio.v3 as iio
+ import numpy as np
+ 
+@@ -10,7 +9,6 @@ import roma
+ import torch
+ import torch.nn.functional as F
+ from torch import Tensor
+-from cuml import HDBSCAN, KMeans
+ from loguru import logger as guru
+ from matplotlib.pyplot import get_cmap
+ from tqdm import tqdm
+@@ -29,6 +27,20 @@ from flow3d.tensor_dataclass import StaticObservations, TrackObservations
+ from flow3d.transforms import cont_6d_to_rmat, rt_to_mat4, solve_procrustes
+ from flow3d.vis.utils import draw_keypoints_video, get_server, project_2d_tracks
+ 
++try:
++    import cupy as cp
++
++    HAS_CUPY = True
++except ImportError:
++    import numpy as cp
++
++    HAS_CUPY = False
++
++try:
++    from cuml import HDBSCAN, KMeans
++except ImportError:
++    from sklearn.cluster import HDBSCAN, KMeans
++
+ 
+ def init_trainable_poses(w2cs: Tensor) -> CameraPoses:
+     N, _, _ = w2cs.shape
+@@ -576,8 +588,8 @@ def sample_initial_bases_centers(
+         model = KMeans(n_clusters=num_bases)
+     else:
+         model = HDBSCAN(min_cluster_size=20, max_cluster_size=num_tracks // 4)
+-    model.fit(vel_dirs)
+-    labels = model.labels_
++    model.fit(cp.asnumpy(vel_dirs) if HAS_CUPY else np.asarray(vel_dirs))
++    labels = np.asarray(model.labels_)
+     num_bases = labels.max().item() + 1
+     sampled_centers = torch.stack(
+         [
+diff --git a/flow3d/trainer.py b/flow3d/trainer.py
+index da38a92..5c68e55 100644
+--- a/flow3d/trainer.py
++++ b/flow3d/trainer.py
+@@ -572,7 +572,8 @@ class Trainer:
+         for _current_xys, _current_radii, _current_img_wh in zip(
+             self._batched_xys, self._batched_radii, self._batched_img_wh
+         ):
+-            sel = _current_radii > 0
++            radii = _current_radii.amax(dim=-1) if _current_radii.ndim == 3 else _current_radii
++            sel = radii > 0
+             gidcs = torch.where(sel)[1]
+             # normalize grads to [-1, 1] screen space
+             xys_grad = _current_xys.grad.clone()
+@@ -586,7 +587,7 @@ class Trainer:
+             )
+             max_radii = torch.maximum(
+                 self.running_stats["max_radii"].index_select(0, gidcs),
+-                _current_radii[sel] / max(_current_img_wh),
++                radii[sel] / max(_current_img_wh),
+             )
+             self.running_stats["max_radii"].index_put((gidcs,), max_radii)
+         return True

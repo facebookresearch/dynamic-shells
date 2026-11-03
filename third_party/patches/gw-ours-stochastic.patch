@@ -1,0 +1,1154 @@
+Our tau-isosurface rasterizer, as a patch on Gaussian Wrapping's `submodules/diff-gaussian-rasterization_ours`
+(github.com/diego1401/GaussianWrapping @ f443b28; Inria/MPII Gaussian-Splatting License, LICENSE.md there). It adds
+the depth of an arbitrary transmittance isosurface T = tau, optionally per pixel (the isosurface loss), and each
+Gaussian's transmittance contribution summed over the rays (transmittance pruning); the package becomes
+`diff_gaussian_rasterization_ours_stochastic`. scripts/install.sh applies it to a copy in .build/, then
+gw-ours-backward-nan-guards.patch.
+
+diff --git a/cuda_rasterizer/rasterizer.h b/cuda_rasterizer/rasterizer.h
+index 27aa836..c31d51c 100755
+--- a/cuda_rasterizer/rasterizer.h
++++ b/cuda_rasterizer/rasterizer.h
+@@ -52,6 +52,9 @@ public:
+         const float tan_fovy,
+         const float kernel_size,
+         const bool prefiltered,
++        float sample_range,
++        float tau,
++        const float* tau_map,
+         float* out_color,
+         float* out_mdepth,
+         float* out_alpha,
+@@ -60,6 +63,47 @@ public:
+         bool require_depth = true,
+         bool debug         = false);
+ 
++    // Forward-only per-Gaussian prune score. Inline-replicates the forward (preprocess + sort +
++    // FORWARD::render, require_depth=true) to fill out_mdepth (the T_p=tau crossing) + max_contributor,
++    // then launches FORWARD::accumulate_score at t_eval = out_mdepth. out_score MUST be pre-zeroed.
++    static int accumulateScore(
++        std::function<char*(size_t)> geometryBuffer,
++        std::function<char*(size_t)> binningBuffer,
++        std::function<char*(size_t)> imageBuffer,
++        std::function<char*(size_t)> tileBuffer,
++        const int P, int SHD, int SHM, int SGD, int SGM,
++        const float* background,
++        const int width, int height,
++        const float* means3D,
++        const float* colors_precomp,
++        const float* opacities,
++        const float* scales,
++        const float* rotations,
++        const float* cov3D_precomp,
++        const float* shs,
++        const float* sg_axis,
++        const float* sg_sharpness,
++        const float* sg_color,
++        const float scale_modifier,
++        const float* viewmatrix,
++        const float* projmatrix,
++        const float* cam_pos,
++        const float tan_fovx,
++        const float tan_fovy,
++        const float kernel_size,
++        const bool prefiltered,
++        float sample_range,
++        float tau,
++        const float* tau_map,
++        float* out_color,
++        float* out_mdepth,
++        float* out_alpha,
++        float* out_normal,
++        float* out_score,
++        float* out_peak,
++        int* radii = nullptr,
++        bool debug = false);
++
+     static void backward(
+         std::function<char*(size_t)> geometryBuffer,
+         const int P, int SHD, int SHM, int SGD, int SGM, int R,
+@@ -161,6 +205,7 @@ public:
+         const float tan_fovy,
+         const float kernel_size,
+         const bool prefiltered,
++        float sample_range,
+         float* out_depth,
+         float* out_sdf,
+         bool* inside,
+@@ -190,6 +235,7 @@ public:
+         const float tan_fovy,
+         const float kernel_size,
+         const bool prefiltered,
++        float sample_range,
+         float* output,
+         bool* inside,
+         bool debug = false);
+diff --git a/cuda_rasterizer/rasterizer_impl.cu b/cuda_rasterizer/rasterizer_impl.cu
+index d3c562b..dd65c09 100755
+--- a/cuda_rasterizer/rasterizer_impl.cu
++++ b/cuda_rasterizer/rasterizer_impl.cu
+@@ -308,6 +308,9 @@ int CudaRasterizer::Rasterizer::forward(
+     const float tan_fovy,
+     const float kernel_size,
+     const bool prefiltered,
++    float sample_range,
++    float tau,
++    const float* tau_map,
+     float* out_color,
+     float* out_mdepth,
+     float* out_alpha,
+@@ -442,7 +445,195 @@ int CudaRasterizer::Rasterizer::forward(
+                    out_normal,
+                    out_mdepth,
+                    imgState.normal_length,
+-                   require_depth),
++                   require_depth,
++                   sample_range,
++                   tau,
++                   tau_map),
++               debug);
++    return num_rendered;
++}
++
++// Forward-only per-Gaussian transmittance-gradient prune score.
++// Inline-replicates Rasterizer::forward (preprocess + sort + FORWARD::render, require_depth=true) so the
++// geom/binning/tile state and out_mdepth/max_contributor are live, then launches FORWARD::accumulate_score.
++// The training forward() above is left untouched. out_score must be pre-zeroed (kernel only atomicAdds).
++int CudaRasterizer::Rasterizer::accumulateScore(
++    std::function<char*(size_t)> geometryBuffer,
++    std::function<char*(size_t)> binningBuffer,
++    std::function<char*(size_t)> imageBuffer,
++    std::function<char*(size_t)> tileBuffer,
++    const int P, int SHD, int SHM, int SGD, int SGM,
++    const float* background,
++    const int width, int height,
++    const float* means3D,
++    const float* colors_precomp,
++    const float* opacities,
++    const float* scales,
++    const float* rotations,
++    const float* cov3D_precomp,
++    const float* shs,
++    const float* sg_axis,
++    const float* sg_sharpness,
++    const float* sg_color,
++    const float scale_modifier,
++    const float* viewmatrix,
++    const float* projmatrix,
++    const float* cam_pos,
++    const float tan_fovx,
++    const float tan_fovy,
++    const float kernel_size,
++    const bool prefiltered,
++    float sample_range,
++    float tau,
++    const float* tau_map,
++    float* out_color,
++    float* out_mdepth,
++    float* out_alpha,
++    float* out_normal,
++    float* out_score,
++    float* out_peak,
++    int* radii,
++    bool debug) {
++    const float focal_y = height / (2.0f * tan_fovy);
++    const float focal_x = width / (2.0f * tan_fovx);
++
++    dim3 tile_grid((width + BLOCK_X - 1) / BLOCK_X, (height + BLOCK_Y - 1) / BLOCK_Y, 1);
++    dim3 block(BLOCK_X, BLOCK_Y, 1);
++    const int tiles = tile_grid.x * tile_grid.y;
++
++    size_t chunk_size       = required<GeometryState>(P);
++    char* chunkptr          = geometryBuffer(chunk_size);
++    GeometryState geomState = GeometryState::fromChunk(chunkptr, P);
++
++    size_t tile_chunk_size     = required<TileState<false>>(tiles);
++    char* tile_chunkptr        = tileBuffer(tile_chunk_size);
++    TileState<false> tileState = TileState<false>::fromChunk(tile_chunkptr, tiles);
++
++    size_t img_chunk_size = required<ImageState>(width * height);
++    char* img_chunkptr    = imageBuffer(img_chunk_size);
++    ImageState imgState   = ImageState::fromChunk(img_chunkptr, width * height);
++
++    if (radii == nullptr) {
++        radii = geomState.internal_radii;
++    }
++
++    if (NUM_CHANNELS != 3 && colors_precomp == nullptr) {
++        throw std::runtime_error("For non-RGB, provide precomputed Gaussian colors!");
++    }
++
++    // Run preprocessing per-Gaussian (transformation, bounding, conversion of SHs to RGB)
++    CHECK_CUDA(FORWARD::preprocess(
++                   P, SHD, SHM, SGD, SGM,
++                   means3D,
++                   colors_precomp,
++                   opacities,
++                   (glm::vec3*)scales,
++                   (float4*)rotations,
++                   cov3D_precomp,
++                   shs,
++                   sg_axis,
++                   sg_sharpness,
++                   sg_color,
++                   scale_modifier,
++                   viewmatrix, projmatrix,
++                   (glm::vec3*)cam_pos,
++                   width, height,
++                   focal_x, focal_y,
++                   tan_fovx, tan_fovy,
++                   kernel_size,
++                   radii,
++                   geomState.clamped,
++                   geomState.means2D,
++                   geomState.depths,
++                   geomState.ray_planes,
++                   geomState.normals,
++                   geomState.rgb,
++                   geomState.conic_opacity,
++                   tile_grid,
++                   geomState.tiles_touched,
++                   prefiltered),
++               debug)
++    CHECK_CUDA(cub::DeviceScan::InclusiveSum(geomState.scanning_space, geomState.scan_size, geomState.tiles_touched, geomState.point_offsets, P), debug)
++
++    int num_rendered;
++    CHECK_CUDA(cudaMemcpy(&num_rendered, geomState.point_offsets + P - 1, sizeof(int), cudaMemcpyDeviceToHost), debug);
++
++    size_t binning_chunk_size = required<BinningState>(num_rendered);
++    char* binning_chunkptr    = binningBuffer(binning_chunk_size);
++    BinningState binningState = BinningState::fromChunk(binning_chunkptr, num_rendered);
++
++    duplicateWithKeys<<<(P + 255) / 256, 256>>>(
++        P,
++        geomState.means2D,
++        geomState.depths,
++        geomState.point_offsets,
++        binningState.point_list_keys_unsorted,
++        binningState.point_list_unsorted,
++        radii,
++        tile_grid);
++    CHECK_CUDA(, debug);
++
++    int bit = getHigherMsb(tile_grid.x * tile_grid.y);
++
++    CHECK_CUDA(cub::DeviceRadixSort::SortPairs(
++                   binningState.list_sorting_space,
++                   binningState.sorting_size,
++                   binningState.point_list_keys_unsorted, binningState.point_list_keys,
++                   binningState.point_list_unsorted, binningState.point_list,
++                   num_rendered, 0, 32 + bit),
++               debug)
++
++    CHECK_CUDA(cudaMemset(tileState.gaussian_ranges, 0, tile_grid.x * tile_grid.y * sizeof(uint2)), debug);
++
++    if (num_rendered > 0)
++        identifyTileRanges<<<(num_rendered + 255) / 256, 256>>>(
++            num_rendered,
++            binningState.point_list_keys,
++            tileState.gaussian_ranges);
++    CHECK_CUDA(, debug);
++
++    // Render (require_depth=true) to fill out_mdepth (the T_p=tau crossing) + tileState.max_contributor.
++    const float* feature_ptr = colors_precomp != nullptr ? colors_precomp : geomState.rgb;
++    CHECK_CUDA(FORWARD::render(
++                   tile_grid, block,
++                   tileState.gaussian_ranges,
++                   binningState.point_list,
++                   width, height,
++                   geomState.means2D,
++                   geomState.conic_opacity,
++                   feature_ptr,
++                   geomState.ray_planes,
++                   geomState.normals,
++                   focal_x, focal_y,
++                   imgState.n_contrib,
++                   tileState.max_contributor,
++                   background,
++                   out_color,
++                   out_alpha,
++                   out_normal,
++                   out_mdepth,
++                   imgState.normal_length,
++                   true,
++                   sample_range,
++                   tau,
++                   tau_map),
++               debug);
++
++    // Score at the rendered out_mdepth (the T_p=tau crossing).
++    CHECK_CUDA(FORWARD::accumulate_score(
++                   tile_grid, block,
++                   tileState.gaussian_ranges,
++                   binningState.point_list,
++                   width, height,
++                   geomState.means2D,
++                   geomState.conic_opacity,
++                   geomState.ray_planes,
++                   tileState.max_contributor,
++                   imgState.n_contrib,
++                   focal_x, focal_y,
++                   out_mdepth,
++                   out_score,
++                   out_peak),
+                debug);
+     return num_rendered;
+ }
+@@ -838,6 +1029,7 @@ int CudaRasterizer::Rasterizer::evaluateSDF(
+     const float tan_fovy,
+     const float kernel_size,
+     const bool prefiltered,
++    float sample_range,
+     float* out_depth,
+     float* out_sdf,
+     bool* inside,
+@@ -1033,7 +1225,8 @@ int CudaRasterizer::Rasterizer::evaluateSDF(
+                    geomState.normals,
+                    out_depth,
+                    out_sdf,
+-                   inside),
++                   inside,
++                   sample_range),
+                debug)
+ 
+     return num_rendered;
+@@ -1062,6 +1255,7 @@ int3 CudaRasterizer::Rasterizer::sampleDepth(
+     const float tan_fovy,
+     const float kernel_size,
+     const bool prefiltered,
++    float sample_range,
+     float* output,
+     bool* inside,
+     bool debug) {
+@@ -1254,7 +1448,8 @@ int3 CudaRasterizer::Rasterizer::sampleDepth(
+                    pointState.median_depth,
+                    duplicated_tile_state.max_contributor,
+                    (float3*)output,
+-                   inside),
++                   inside,
++                   sample_range),
+                debug)
+ 
+     return {num_rendered, num_evaluation, num_duplicated_tiles};
+diff --git a/cuda_rasterizer/render_forward.cu b/cuda_rasterizer/render_forward.cu
+index 717914d..df18e31 100755
+--- a/cuda_rasterizer/render_forward.cu
++++ b/cuda_rasterizer/render_forward.cu
+@@ -408,7 +408,10 @@ __global__ void __launch_bounds__(BLOCK_X* BLOCK_Y)
+         float* __restrict__ out_alpha,
+         float* __restrict__ out_normal,
+         float* __restrict__ out_mdepth,
+-        float* __restrict__ normal_length) {
++        float* __restrict__ normal_length,
++        const float sample_range,
++        const float tau,
++        const float* __restrict__ tau_map) {
+     // Identify current tile and associated min/max pixel range.
+     auto block                 = cg::this_thread_block();
+     uint32_t horizontal_blocks = (W + BLOCK_X - 1) / BLOCK_X;
+@@ -423,6 +426,9 @@ __global__ void __launch_bounds__(BLOCK_X* BLOCK_Y)
+ 
+     // Check if this thread is associated with a valid pixel or outside.
+     bool inside = pix.x < W && pix.y < H;
++    // Per-pixel transmittance crossing level: tau_map[pix_id] when provided (guard OOB on !inside),
++    // else the scalar tau (byte-exact with the pre-tau_map kernel).
++    const float tau_eff = (tau_map != nullptr && inside) ? tau_map[pix_id] : tau;
+     // Done threads can help with fetching, but don't rasterize
+     bool done = !inside;
+ 
+@@ -514,7 +520,7 @@ __global__ void __launch_bounds__(BLOCK_X* BLOCK_Y)
+                 Normal[1] += normal.y * aT;
+                 Normal[2] += normal.z * aT;
+ #if defined(MEDIAN_DEPTH_INIT)
+-                mDepthinit = T > 0.5f ? t : mDepthinit;
++                mDepthinit = T > tau_eff ? t : mDepthinit;
+ #elif defined(MEAN_DEPTH_INIT)
+                 mDepthinit += aT * t;
+ #elif defined(MOST_VISIBLE_INIT)
+@@ -559,9 +565,12 @@ __global__ void __launch_bounds__(BLOCK_X* BLOCK_Y)
+ #if defined(MEAN_DEPTH_INIT)
+         mDepthinit = mDepthinit / (1.f - T);
+ #endif
+-        float depth_min = fmaxf(mDepthinit - SAMPLE_RANGE, 0.f);
+-        float depth_max = fmaxf(mDepthinit + SAMPLE_RANGE, 0.f);
+-        bool in_range   = T <= MIN_TRANSMITTANCE;
++        const float sr  = sample_range > 0.f ? sample_range : SAMPLE_RANGE;
++        float depth_min = fmaxf(mDepthinit - sr, 0.f);
++        float depth_max = fmaxf(mDepthinit + sr, 0.f);
++        // tau-aware "a crossing exists" gate: a T_p=tau crossing needs final T below tau (with the
++        // same 0.05 margin as the original 0.45 gate). At tau=0.5 this folds to T<=0.45f (byte-exact).
++        bool in_range   = T <= tau_eff - (0.5f - MIN_TRANSMITTANCE);
+ 
+         auto iter = [&] __device__(auto first_const) {
+             constexpr bool FIRST           = decltype(first_const)::value;
+@@ -621,12 +630,12 @@ __global__ void __launch_bounds__(BLOCK_X* BLOCK_Y)
+                 }
+             }
+             if constexpr (FIRST) {
+-                in_range = (T_p[0] >= 0.5f) && (T_p[SPLIT] <= 0.5f) && in_range;
++                in_range = (T_p[0] >= tau_eff) && (T_p[SPLIT] <= tau_eff) && in_range;
+             }
+             int start_id = 0;
+ #pragma unroll
+             for (int p = 1; p < SPLIT; p++) {
+-                start_id = T_p[p] >= 0.5f ? p : start_id;
++                start_id = T_p[p] >= tau_eff ? p : start_id;
+             }
+             depth_max  = depth_min + (start_id + 1) * interval;
+             depth_min  = depth_min + (start_id + 0) * interval;
+@@ -638,7 +647,7 @@ __global__ void __launch_bounds__(BLOCK_X* BLOCK_Y)
+         for (int i = 0; i < SPLIT_ITERATIONS - 1; i++)
+             iter(std::false_type{});
+ 
+-        float w_max = __saturatef((T_p[0] - 0.5f) / (T_p[0] - T_p[SPLIT]));
++        float w_max = __saturatef((T_p[0] - tau_eff) / (T_p[0] - T_p[SPLIT]));
+         float w_min = 1.f - w_max;
+         mDepth      = in_range ? w_max * depth_max + w_min * depth_min : 0.f;
+     }
+@@ -690,13 +699,16 @@ void FORWARD::render(
+     float* out_normal,
+     float* out_mdepth,
+     float* normal_length,
+-    bool require_depth) {
++    bool require_depth,
++    float sample_range,
++    float tau,
++    const float* tau_map) {
+ #define RENDER_CUDA_CALL(template_depth)                                                \
+     renderCUDA<NUM_CHANNELS, template_depth, SPLIT, SPLIT_ITERATIONS><<<grid, block>>>( \
+         ranges, point_list, W, H, means2D, conic_opacity, colors,                       \
+         ray_planes, normals, focal_x, focal_y,                                          \
+         n_contrib, max_contributor, bg_color, out_color, out_alpha,                     \
+-        out_normal, out_mdepth, normal_length)
++        out_normal, out_mdepth, normal_length, sample_range, tau, tau_map)
+ 
+     if (require_depth)
+         RENDER_CUDA_CALL(true);
+@@ -706,6 +718,142 @@ void FORWARD::render(
+ #undef RENDER_CUDA_CALL
+ }
+ 
++// atomicMax for NON-NEGATIVE floats. Gt*Tprev >= 0, and the int bit-pattern of non-negative IEEE-754
++// floats is monotonic, so atomicMax on the reinterpreted int returns the float maximum. The target
++// buffer must be zero-initialized (0.0f is the identity for a max over non-negative values).
++__device__ __forceinline__ float atomicMaxPos(float* addr, float value) {
++    return __int_as_float(atomicMax((int*)addr, __float_as_int(value)));
++}
++
++// Forward-only per-Gaussian prune score. One front-to-back pass over the splats renderCUDA phase-B blends
++// (bounded by max_contributor, cut at n_contrib), per pixel at the z-depth t_eval = the T_p=tau crossing.
++// atomicAdds each splat's occlusion weight w_j = Gt_j * Tprev_j into score[global_id] (Tprev_j =
++// prod_{k<j}(1 - Gt_k), the transmittance before j): surface splats high (keep), deep interior ~0 (prune).
++__global__ void __launch_bounds__(BLOCK_X* BLOCK_Y)
++    accumulateScoreCUDA(
++        const uint2* __restrict__ ranges,
++        const uint32_t* __restrict__ point_list,
++        int W, int H,
++        const float2* __restrict__ points_xy_image,
++        const float4* __restrict__ conic_opacity,
++        const float4* __restrict__ ray_planes,
++        const uint32_t* __restrict__ max_contributors,
++        const uint32_t* __restrict__ n_contrib,
++        const float focal_x,
++        const float focal_y,
++        const float* __restrict__ t_eval,
++        float* __restrict__ score,
++        float* __restrict__ peak) {
++    // Identify current tile and associated min/max pixel range (mirrors renderCUDA).
++    auto block                 = cg::this_thread_block();
++    uint32_t horizontal_blocks = (W + BLOCK_X - 1) / BLOCK_X;
++    uint32_t block_id          = block.group_index().y * horizontal_blocks + block.group_index().x;
++    uint2 pix_min              = {block.group_index().x * BLOCK_X, block.group_index().y * BLOCK_Y};
++    uint2 pix                  = {pix_min.x + block.thread_index().x, pix_min.y + block.thread_index().y};
++    uint32_t pix_id            = W * pix.y + pix.x;
++    float2 pixf                = {static_cast<float>(pix.x), static_cast<float>(pix.y)};
++    // out_mdepth is a z-depth (mDepth_along_ray * rln); t_eval is converted back to along-ray below.
++    const float2 pixnf = {(pixf.x - static_cast<float>(W - 1) / 2.f) / focal_x, (pixf.y - static_cast<float>(H - 1) / 2.f) / focal_y};
++    const float rln    = rnorm3df(pixnf.x, pixnf.y, 1.f);
++
++    bool inside = pix.x < W && pix.y < H;
++    // t_eval is a per-pixel z-depth; <=0 means no valid crossing -> pixel contributes nothing.
++    const float t_eval_z   = inside ? t_eval[pix_id] : 0.f;
++    const bool active      = inside && (t_eval_z > 0.f);
++    const float t_eval_ray = t_eval_z / rln;
++    // Blend exactly the splats renderCUDA phase-A did (n_contrib = last splat before T saturated).
++    const uint32_t last_contributor = inside ? n_contrib[pix_id] : 0;
++
++    uint2 range                    = ranges[block_id];
++    const uint32_t max_contributor = max_contributors[block_id];
++    const int rounds               = (max_contributor + BLOCK_SIZE - 1) / BLOCK_SIZE;
++
++    __shared__ float2 collected_xy[BLOCK_SIZE];
++    __shared__ float4 collected_conic_opacity[BLOCK_SIZE];
++    __shared__ float4 collected_ray_planes[BLOCK_SIZE];
++    __shared__ uint32_t collected_id[BLOCK_SIZE];
++
++    // Recompute Gt = alpha * m for splat j, byte-identical to renderCUDA phase-B (ok=false on a skip).
++    auto gt_of = [&] __device__(int j, bool& ok) -> float {
++        float2 xy    = collected_xy[j];
++        float2 d     = {xy.x - pixf.x, xy.y - pixf.y};
++        float4 con_o = collected_conic_opacity[j];
++        float power  = -0.5f * (con_o.x * d.x * d.x + con_o.z * d.y * d.y) - con_o.y * d.x * d.y;
++        if (power > 0.0f) {
++            ok = false;
++            return 0.f;
++        }
++        float alpha = fminf(0.99f, con_o.w * expf(power));
++        if (alpha < 1.0f / 255.0f) {
++            ok = false;
++            return 0.f;
++        }
++        float4 ray_plane   = collected_ray_planes[j];
++        const float t_peak = ray_plane.x * d.x + ray_plane.y * d.y + ray_plane.z;
++        const float rsigma = ray_plane.w;
++        const bool ball    = rsigma > 0;
++        float delta        = (t_eval_ray - t_peak) * rsigma;
++        float g            = ball ? expf(-0.5f * delta * delta) : 0.f;
++        float m            = (t_eval_ray > t_peak) ? 1.f : g;
++        ok                 = true;
++        return alpha * m;
++    };
++
++    // Front-to-back pass: atomicAdd w_j = Gt_j * Tprev_j per Gaussian, Tprev = prod_{k<j}(1 - Gt_k).
++    float Tprev          = 1.f;
++    int toDo             = max_contributor;
++    uint32_t contributor = 0;
++    bool done            = !active;
++    for (int i = 0; i < rounds; i++, toDo -= BLOCK_SIZE) {
++        block.sync();
++        int progress = i * BLOCK_SIZE + block.thread_rank();
++        if (progress < max_contributor) {
++            int coll_id                                  = point_list[range.x + progress];
++            collected_id[block.thread_rank()]            = coll_id;
++            collected_xy[block.thread_rank()]            = points_xy_image[coll_id];
++            collected_conic_opacity[block.thread_rank()] = conic_opacity[coll_id];
++            collected_ray_planes[block.thread_rank()]    = ray_planes[coll_id];
++        }
++        block.sync();
++        for (int j = 0; !done && j < min(BLOCK_SIZE, toDo); j++) {
++            contributor++;
++            done = done || (contributor > last_contributor);
++            if (done)
++                break;
++            bool ok;
++            float Gt = gt_of(j, ok);
++            if (!ok)
++                continue;
++            atomicAdd(&score[collected_id[j]], Gt * Tprev);
++            atomicMaxPos(&peak[collected_id[j]], Gt * Tprev);   // peak = max over rays of Gt*Tprev (footprint-invariant)
++            Tprev *= (1.f - Gt);
++        }
++    }
++}
++
++void FORWARD::accumulate_score(
++    const dim3 grid, dim3 block,
++    const uint2* ranges,
++    const uint32_t* point_list,
++    int W, int H,
++    const float2* means2D,
++    const float4* conic_opacity,
++    const float4* ray_planes,
++    const uint32_t* max_contributors,
++    const uint32_t* n_contrib,
++    const float focal_x,
++    const float focal_y,
++    const float* t_eval,
++    float* score,
++    float* peak) {
++    accumulateScoreCUDA<<<grid, block>>>(
++        ranges, point_list, W, H,
++        means2D, conic_opacity, ray_planes,
++        max_contributors, n_contrib,
++        focal_x, focal_y,
++        t_eval, score, peak);
++}
++
+ void FORWARD::preprocess(
+     const int P, int SHD, int SHM, int SGD, int SGM,
+     const float* means3D,
+diff --git a/cuda_rasterizer/render_forward.h b/cuda_rasterizer/render_forward.h
+index 8c89e37..90a363e 100755
+--- a/cuda_rasterizer/render_forward.h
++++ b/cuda_rasterizer/render_forward.h
+@@ -74,7 +74,28 @@ void render(
+     float* out_normal,
+     float* out_mdepth,
+     float* normal_length,
+-    bool require_depth);
++    bool require_depth,
++    float sample_range,
++    float tau,
++    const float* tau_map);
++
++// Forward-only per-Gaussian prune score: for each contributing splat i at the per-pixel z-depth t_eval,
++// atomicAdds the front-to-back occlusion weight Gt_i * Tprev_i (deep interior ~0 == prune, surface high == keep).
++void accumulate_score(
++    const dim3 grid, dim3 block,
++    const uint2* ranges,
++    const uint32_t* point_list,
++    int W, int H,
++    const float2* means2D,
++    const float4* conic_opacity,
++    const float4* ray_planes,
++    const uint32_t* max_contributors,
++    const uint32_t* n_contrib,
++    const float focal_x,
++    const float focal_y,
++    const float* t_eval,
++    float* score,
++    float* peak);
+ } // namespace FORWARD
+ 
+ #endif
+\ No newline at end of file
+diff --git a/cuda_rasterizer/sample_forward.cu b/cuda_rasterizer/sample_forward.cu
+index 6e64322..9480e02 100644
+--- a/cuda_rasterizer/sample_forward.cu
++++ b/cuda_rasterizer/sample_forward.cu
+@@ -186,7 +186,8 @@ __global__ void __launch_bounds__(BLOCK_SIZE)
+         const float3* __restrict__ normals,
+         float* __restrict__ median_depth,
+         float* __restrict__ output,
+-        bool* __restrict__ inside_output) {
++        bool* __restrict__ inside_output,
++        const float sample_range) {
+     auto block                 = cg::this_thread_block();
+     const uint32_t block_id    = block.group_index().x;
+     const int tile_id          = tile_ids[block_id];
+@@ -307,6 +308,7 @@ __global__ void __launch_bounds__(BLOCK_SIZE)
+ 
+     const uint32_t max_contributor = s_block_max;
+ 
++    const float sr = sample_range > 0.f ? sample_range : SAMPLE_RANGE;
+     float depth_min[SAMPLES_PRE_ROUND];
+     float depth_max[SAMPLES_PRE_ROUND];
+     for (int p = 0; p < point_num_round; p++) {
+@@ -315,8 +317,8 @@ __global__ void __launch_bounds__(BLOCK_SIZE)
+ #else
+         float mDepthinit = Depth[p];
+ #endif
+-        depth_min[p] = fmaxf(mDepthinit - SAMPLE_RANGE * 2.f, 0.f);
+-        depth_max[p] = fmaxf(mDepthinit + SAMPLE_RANGE * 2.f, 0.f);
++        depth_min[p] = fmaxf(mDepthinit - sr * 2.f, 0.f);
++        depth_max[p] = fmaxf(mDepthinit + sr * 2.f, 0.f);
+     }
+     float T_p[SAMPLES_PRE_ROUND][SPLIT + 1];
+     bool inside_range[SAMPLES_PRE_ROUND] = {false};
+@@ -445,7 +447,8 @@ __global__ void __launch_bounds__(BLOCK_SIZE)
+         float* __restrict__ median_depth,
+         uint32_t* __restrict__ out_max_contributor,
+         float3* __restrict__ output,
+-        bool* __restrict__ inside_output) {
++        bool* __restrict__ inside_output,
++        const float sample_range) {
+     auto block                 = cg::this_thread_block();
+     const uint32_t block_id    = block.group_index().x;
+     const int tile_id          = tile_ids[block_id];
+@@ -570,6 +573,7 @@ __global__ void __launch_bounds__(BLOCK_SIZE)
+ 
+     const uint32_t max_contributor = s_block_max;
+ 
++    const float sr = sample_range > 0.f ? sample_range : SAMPLE_RANGE;
+     float depth_min[SAMPLES_PRE_ROUND];
+     float depth_max[SAMPLES_PRE_ROUND];
+     for (int p = 0; p < point_num_round; p++) {
+@@ -578,8 +582,8 @@ __global__ void __launch_bounds__(BLOCK_SIZE)
+ #else
+         float mDepthinit = Depth[p];
+ #endif
+-        depth_min[p] = fmaxf(mDepthinit - SAMPLE_RANGE, 0.f);
+-        depth_max[p] = fmaxf(mDepthinit + SAMPLE_RANGE, 0.f);
++        depth_min[p] = fmaxf(mDepthinit - sr, 0.f);
++        depth_max[p] = fmaxf(mDepthinit + sr, 0.f);
+     }
+     float T_p[SAMPLES_PRE_ROUND][SPLIT + 1];
+     bool inside_range[SAMPLES_PRE_ROUND] = {false};
+@@ -783,7 +787,8 @@ void FORWARD::evaluateSDF(
+     const float3* normals,
+     float* median_depth,
+     float* output,
+-    bool* inside_output) {
++    bool* inside_output,
++    float sample_range) {
+     if (num_duplicated_tiles == 0)
+         return;
+     evaluateSDFCUDA<SAMPLE_BATCH_SIZE, SPLIT, SPLIT_ITERATIONS + 1><<<num_duplicated_tiles, BLOCK_SIZE>>>(
+@@ -803,7 +808,8 @@ void FORWARD::evaluateSDF(
+         normals,
+         median_depth,
+         output,
+-        inside_output);
++        inside_output,
++        sample_range);
+ }
+ 
+ void FORWARD::sampleDepth(
+@@ -825,7 +831,8 @@ void FORWARD::sampleDepth(
+     float* median_depth,
+     uint32_t* max_contributor,
+     float3* output,
+-    bool* inside) {
++    bool* inside,
++    float sample_range) {
+     if (num_duplicated_tiles == 0)
+         return;
+     sampleDepthCUDA<SAMPLE_BATCH_SIZE, SPLIT, SPLIT_ITERATIONS><<<num_duplicated_tiles, BLOCK_SIZE>>>(
+@@ -846,5 +853,6 @@ void FORWARD::sampleDepth(
+         median_depth,
+         max_contributor,
+         output,
+-        inside);
++        inside,
++        sample_range);
+ }
+\ No newline at end of file
+diff --git a/cuda_rasterizer/sample_forward.h b/cuda_rasterizer/sample_forward.h
+index fa2ea29..0dc7a56 100644
+--- a/cuda_rasterizer/sample_forward.h
++++ b/cuda_rasterizer/sample_forward.h
+@@ -43,7 +43,8 @@ void evaluateSDF(
+     const float3* normals,
+     float* median_depth,
+     float* output,
+-    bool* inside_output);
++    bool* inside_output,
++    float sample_range);
+ 
+ void evaluateTransmittance(
+     const int num_duplicated_tiles,
+@@ -83,7 +84,8 @@ void sampleDepth(
+     float* median_depth,
+     uint32_t* max_contributor,
+     float3* output,
+-    bool* inside);
++    bool* inside,
++    float sample_range);
+ } // namespace FORWARD
+ 
+ #endif
+\ No newline at end of file
+diff --git a/diff_gaussian_rasterization_ours/__init__.py b/diff_gaussian_rasterization_ours_stochastic/__init__.py
+similarity index 85%
+rename from diff_gaussian_rasterization_ours/__init__.py
+rename to diff_gaussian_rasterization_ours_stochastic/__init__.py
+index 5091142..9c1e6da 100755
+--- a/diff_gaussian_rasterization_ours/__init__.py
++++ b/diff_gaussian_rasterization_ours_stochastic/__init__.py
+@@ -68,6 +68,11 @@ class _RasterizeGaussians(torch.autograd.Function):
+         raster_settings,
+     ):
+ 
++        # Per-pixel tau crossing map (H,W) when provided, else an empty tensor -> C++ uses the scalar tau.
++        tau_map = raster_settings.tau_map
++        if tau_map is None:
++            tau_map = torch.empty(0, dtype=torch.float32, device=means3D.device)
++
+         # Restructure arguments the way that the C++ lib expects them
+         args = (
+             raster_settings.bg,
+@@ -93,6 +98,9 @@ class _RasterizeGaussians(torch.autograd.Function):
+             raster_settings.image_width,
+             raster_settings.campos,
+             raster_settings.prefiltered,
++            raster_settings.sample_range,
++            raster_settings.tau,
++            tau_map,
+             raster_settings.require_depth,
+             raster_settings.debug,
+         )
+@@ -267,6 +275,9 @@ class GaussianRasterizationSettings(NamedTuple):
+     prefiltered: bool
+     require_depth: bool
+     debug: bool
++    sample_range: float = 0.0
++    tau: float = 0.5
++    tau_map: torch.Tensor = None   # optional per-pixel (H,W) crossing levels; None -> use scalar tau
+ 
+ 
+ class GaussianRasterizer(nn.Module):
+@@ -335,6 +346,79 @@ class GaussianRasterizer(nn.Module):
+             raster_settings,
+         )
+ 
++    def accumulate_score(
++        self,
++        means3D,
++        opacities,
++        scales=None,
++        rotations=None,
++        cov3D_precomp=None,
++    ):
++        """Per-Gaussian prune scores (forward-only, no autograd) at the rendered T_p=tau crossing.
++        Returns (score, peak): score_i = sum_pixels Gt_i*Tprev_i (footprint-weighted); peak_i =
++        max_pixels Gt_i*Tprev_i (footprint-invariant peak-ray occlusion, in [0,1]). opacities is the
++        RAW per-Gaussian opacity (preprocess dilates it)."""
++        raster_settings = self.raster_settings
++
++        if ((scales is None or rotations is None) and cov3D_precomp is None) or (
++            (scales is not None or rotations is not None) and cov3D_precomp is not None
++        ):
++            raise Exception("Please provide exactly one of either scale/rotation pair or precomputed 3D covariance!")
++
++        if scales is None:
++            scales = torch.Tensor([])
++        if rotations is None:
++            rotations = torch.Tensor([])
++        if cov3D_precomp is None:
++            cov3D_precomp = torch.Tensor([])
++
++        # Zeros colors_precomp so preprocess skips the (empty) SHs; the scratch colour is discarded.
++        colors_precomp = torch.zeros((means3D.shape[0], 3), dtype=means3D.dtype, device=means3D.device)
++        shs = torch.Tensor([])
++        n = means3D.shape[0]
++        sg_axis = torch.zeros(n, raster_settings.sg_degree, 3, device=means3D.device)
++        sg_sharpness = torch.zeros(n, raster_settings.sg_degree, device=means3D.device)
++        sg_color = torch.zeros(n, raster_settings.sg_degree, 3, device=means3D.device)
++
++        # tau_map: None -> empty tensor (C++ uses nullptr -> scalar tau).
++        tau_map = raster_settings.tau_map
++        if tau_map is None:
++            tau_map = torch.empty(0, dtype=torch.float32, device=means3D.device)
++
++        args = (
++            raster_settings.bg,
++            means3D,
++            colors_precomp,
++            opacities,
++            scales,
++            rotations,
++            cov3D_precomp,
++            shs,
++            sg_axis,
++            sg_sharpness,
++            sg_color,
++            raster_settings.sh_degree,
++            raster_settings.sg_degree,
++            raster_settings.scale_modifier,
++            raster_settings.viewmatrix,
++            raster_settings.projmatrix,
++            raster_settings.tanfovx,
++            raster_settings.tanfovy,
++            raster_settings.kernel_size,
++            raster_settings.image_height,
++            raster_settings.image_width,
++            raster_settings.campos,
++            raster_settings.prefiltered,
++            raster_settings.sample_range,
++            raster_settings.tau,
++            tau_map,
++            raster_settings.debug,
++        )
++
++        with torch.no_grad():
++            num_rendered, score, peak = _C.accumulate_score(*args)
++        return score, peak
++
+     def integrate(
+         self,
+         points3D,
+@@ -450,6 +534,7 @@ class GaussianRasterizer(nn.Module):
+             raster_settings.image_width,
+             raster_settings.campos,
+             raster_settings.prefiltered,
++            raster_settings.sample_range,
+             raster_settings.debug,
+         )
+ 
+@@ -515,6 +600,7 @@ class _SampleDepth(torch.autograd.Function):
+             raster_settings.image_width,
+             raster_settings.campos,
+             raster_settings.prefiltered,
++            raster_settings.sample_range,
+             raster_settings.debug,
+         )
+ 
+diff --git a/ext.cpp b/ext.cpp
+index c9abf00..8f76d9d 100755
+--- a/ext.cpp
++++ b/ext.cpp
+@@ -15,6 +15,7 @@
+ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+   m.def("rasterize_gaussians", &RasterizeGaussiansCUDA);
+   m.def("rasterize_gaussians_backward", &RasterizeGaussiansBackwardCUDA);
++  m.def("accumulate_score", &AccumulateScoreCUDA);
+   m.def("integrate_gaussians_to_points", &IntegrateGaussiansToPointsCUDA);
+   m.def("evaluate_sdf_from_signle_view", &evaluateSDFfromSingleView);
+   m.def("mark_visible", &markVisible);
+diff --git a/rasterize_points.cu b/rasterize_points.cu
+index 86a4cbf..92c054e 100755
+--- a/rasterize_points.cu
++++ b/rasterize_points.cu
+@@ -61,6 +61,9 @@ RasterizeGaussiansCUDA(
+     const int image_width,
+     const torch::Tensor& campos,
+     const bool prefiltered,
++    const float sample_range,
++    const float tau,
++    const torch::Tensor& tau_map,
+     const bool require_depth,
+     const bool debug) {
+     if (means3D.ndimension() != 2 || means3D.size(1) != 3) {
+@@ -74,6 +77,10 @@ RasterizeGaussiansCUDA(
+     auto int_opts   = means3D.options().dtype(torch::kInt32);
+     auto float_opts = means3D.options().dtype(torch::kFloat32);
+ 
++    // Per-pixel tau crossing levels (H*W floats), or nullptr -> render uses the scalar tau (back-compat).
++    torch::Tensor tau_map_c  = (tau_map.numel() > 0) ? tau_map.contiguous() : tau_map;
++    const float* tau_map_ptr = (tau_map.numel() > 0) ? tau_map_c.data_ptr<float>() : nullptr;
++
+     torch::Tensor out_color  = torch::full({NUM_CHANNELS, H, W}, 0.0, float_opts);
+     torch::Tensor out_mdepth = torch::full({1, H, W}, 0.0, float_opts);
+     torch::Tensor out_alpha  = torch::full({1, H, W}, 0.0, float_opts);
+@@ -127,6 +134,9 @@ RasterizeGaussiansCUDA(
+             tan_fovy,
+             kernel_size,
+             prefiltered,
++            sample_range,
++            tau,
++            tau_map_ptr,
+             out_color.contiguous().data_ptr<float>(),
+             out_mdepth.contiguous().data_ptr<float>(),
+             out_alpha.contiguous().data_ptr<float>(),
+@@ -138,6 +148,124 @@ RasterizeGaussiansCUDA(
+     return std::make_tuple(rendered, out_color, out_alpha, out_normal, out_mdepth, radii, geomBuffer, binningBuffer, imgBuffer, tileBuffer);
+ }
+ 
++std::tuple<int, torch::Tensor, torch::Tensor>
++AccumulateScoreCUDA(
++    const torch::Tensor& background,
++    const torch::Tensor& means3D,
++    const torch::Tensor& colors,
++    const torch::Tensor& opacity,
++    const torch::Tensor& scales,
++    const torch::Tensor& rotations,
++    const torch::Tensor& cov3D_precomp,
++    const torch::Tensor& sh,
++    const torch::Tensor& sg_axis,
++    const torch::Tensor& sg_sharpness,
++    const torch::Tensor& sg_color,
++    const int sh_degree,
++    const int sg_degree,
++    const float scale_modifier,
++    const torch::Tensor& viewmatrix,
++    const torch::Tensor& projmatrix,
++    const float tan_fovx,
++    const float tan_fovy,
++    const float kernel_size,
++    const int image_height,
++    const int image_width,
++    const torch::Tensor& campos,
++    const bool prefiltered,
++    const float sample_range,
++    const float tau,
++    const torch::Tensor& tau_map,
++    const bool debug) {
++    if (means3D.ndimension() != 2 || means3D.size(1) != 3) {
++        AT_ERROR("means3D must have dimensions (num_points, 3)");
++    }
++
++    const int P = means3D.size(0);
++    const int H = image_height;
++    const int W = image_width;
++
++    auto int_opts   = means3D.options().dtype(torch::kInt32);
++    auto float_opts = means3D.options().dtype(torch::kFloat32);
++
++    // Per-pixel tau crossing levels (H*W floats), or nullptr -> render uses the scalar tau (back-compat).
++    torch::Tensor tau_map_c  = (tau_map.numel() > 0) ? tau_map.contiguous() : tau_map;
++    const float* tau_map_ptr = (tau_map.numel() > 0) ? tau_map_c.data_ptr<float>() : nullptr;
++
++    // The accumulate target (kernel only atomicAdds into it).
++    torch::Tensor out_score = torch::zeros({P}, float_opts);
++    // Peak per-Gaussian occlusion (kernel atomicMaxs Gt*Tprev into it); zero-init = max identity.
++    torch::Tensor out_peak = torch::zeros({P}, float_opts);
++
++    // Scratch render outputs (the inline forward fills these; out_mdepth is the tau-crossing t_eval).
++    torch::Tensor out_color  = torch::full({NUM_CHANNELS, H, W}, 0.0, float_opts);
++    torch::Tensor out_mdepth = torch::full({1, H, W}, 0.0, float_opts);
++    torch::Tensor out_alpha  = torch::full({1, H, W}, 0.0, float_opts);
++    torch::Tensor out_normal = torch::full({3, H, W}, 0.0, float_opts);
++    torch::Tensor radii      = torch::full({P}, 0, means3D.options().dtype(torch::kInt32));
++
++    torch::Device device(torch::kCUDA);
++    torch::TensorOptions options(torch::kByte);
++    torch::Tensor geomBuffer                 = torch::empty({0}, options.device(device));
++    torch::Tensor binningBuffer              = torch::empty({0}, options.device(device));
++    torch::Tensor imgBuffer                  = torch::empty({0}, options.device(device));
++    torch::Tensor tileBuffer                 = torch::empty({0}, options.device(device));
++    std::function<char*(size_t)> geomFunc    = resizeFunctional(geomBuffer);
++    std::function<char*(size_t)> binningFunc = resizeFunctional(binningBuffer);
++    std::function<char*(size_t)> imgFunc     = resizeFunctional(imgBuffer);
++    std::function<char*(size_t)> tileFunc    = resizeFunctional(tileBuffer);
++
++    int rendered = 0;
++    if (P != 0) {
++        int SHM = 0, SGM = 0;
++        if (sh.size(0) != 0) {
++            SHM = sh.size(1);
++        }
++        if (sg_color.size(0) != 0) {
++            SGM = sg_color.size(1);
++        }
++
++        rendered = CudaRasterizer::Rasterizer::accumulateScore(
++            geomFunc,
++            binningFunc,
++            imgFunc,
++            tileFunc,
++            P, sh_degree, SHM, sg_degree, SGM,
++            background.contiguous().data_ptr<float>(),
++            W, H,
++            means3D.contiguous().data_ptr<float>(),
++            colors.contiguous().data_ptr<float>(),
++            opacity.contiguous().data_ptr<float>(),
++            scales.contiguous().data_ptr<float>(),
++            rotations.contiguous().data_ptr<float>(),
++            cov3D_precomp.contiguous().data_ptr<float>(),
++            sh.contiguous().data_ptr<float>(),
++            sg_axis.contiguous().data_ptr<float>(),
++            sg_sharpness.contiguous().data_ptr<float>(),
++            sg_color.contiguous().data_ptr<float>(),
++            scale_modifier,
++            viewmatrix.contiguous().data_ptr<float>(),
++            projmatrix.contiguous().data_ptr<float>(),
++            campos.contiguous().data_ptr<float>(),
++            tan_fovx,
++            tan_fovy,
++            kernel_size,
++            prefiltered,
++            sample_range,
++            tau,
++            tau_map_ptr,
++            out_color.contiguous().data_ptr<float>(),
++            out_mdepth.contiguous().data_ptr<float>(),
++            out_alpha.contiguous().data_ptr<float>(),
++            out_normal.contiguous().data_ptr<float>(),
++            out_score.contiguous().data_ptr<float>(),
++            out_peak.contiguous().data_ptr<float>(),
++            radii.contiguous().data_ptr<int>(),
++            debug);
++    }
++    return std::make_tuple(rendered, out_score, out_peak);
++}
++
+ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+ RasterizeGaussiansBackwardCUDA(
+     const torch::Tensor& background,
+@@ -384,6 +512,7 @@ evaluateSDFfromSingleView(
+     const int image_width,
+     const torch::Tensor& campos,
+     const bool prefiltered,
++    const float sample_range,
+     const bool debug) {
+     if (means3D.ndimension() != 2 || means3D.size(1) != 3) {
+         AT_ERROR("means3D must have dimensions (num_points, 3)");
+@@ -447,6 +576,7 @@ evaluateSDFfromSingleView(
+             tan_fovy,
+             kernel_size,
+             prefiltered,
++            sample_range,
+             out_depth.contiguous().data_ptr<float>(),
+             out_sdf.contiguous().data_ptr<float>(),
+             inside.contiguous().data_ptr<bool>(),
+@@ -474,6 +604,7 @@ SampleRasterizedDepthCUDA(
+     const int image_width,
+     const torch::Tensor& campos,
+     const bool prefiltered,
++    const float sample_range,
+     const bool debug) {
+     if (means3D.ndimension() != 2 || means3D.size(1) != 3) {
+         AT_ERROR("means3D must have dimensions (num_points, 3)");
+@@ -538,6 +669,7 @@ SampleRasterizedDepthCUDA(
+             tan_fovy,
+             kernel_size,
+             prefiltered,
++            sample_range,
+             output.contiguous().data_ptr<float>(),
+             inside.contiguous().data_ptr<bool>(),
+             debug);
+diff --git a/rasterize_points.h b/rasterize_points.h
+index a3aa89e..98b6f5d 100755
+--- a/rasterize_points.h
++++ b/rasterize_points.h
+@@ -40,9 +40,45 @@ RasterizeGaussiansCUDA(
+     const int image_width,
+     const torch::Tensor& campos,
+     const bool prefiltered,
++    const float sample_range,
++    const float tau,
++    const torch::Tensor& tau_map,
+     const bool require_depth,
+     const bool debug);
+ 
++// Forward-only per-Gaussian prune score. Returns (num_rendered, score (P,), peak (P,)); score_i =
++// sum_pixels Gt_i*Tprev_i and peak_i = max_pixels Gt_i*Tprev_i at the rendered T_p=tau crossing
++// (score = footprint-weighted, peak = footprint-invariant peak-ray occlusion; low == prune).
++std::tuple<int, torch::Tensor, torch::Tensor>
++AccumulateScoreCUDA(
++    const torch::Tensor& background,
++    const torch::Tensor& means3D,
++    const torch::Tensor& colors,
++    const torch::Tensor& opacity,
++    const torch::Tensor& scales,
++    const torch::Tensor& rotations,
++    const torch::Tensor& cov3D_precomp,
++    const torch::Tensor& sh,
++    const torch::Tensor& sg_axis,
++    const torch::Tensor& sg_sharpness,
++    const torch::Tensor& sg_color,
++    const int sh_degree,
++    const int sg_degree,
++    const float scale_modifier,
++    const torch::Tensor& viewmatrix,
++    const torch::Tensor& projmatrix,
++    const float tan_fovx,
++    const float tan_fovy,
++    const float kernel_size,
++    const int image_height,
++    const int image_width,
++    const torch::Tensor& campos,
++    const bool prefiltered,
++    const float sample_range,
++    const float tau,
++    const torch::Tensor& tau_map,
++    const bool debug);
++
+ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+ RasterizeGaussiansBackwardCUDA(
+     const torch::Tensor& background,
+@@ -126,6 +162,7 @@ evaluateSDFfromSingleView(
+     const int image_width,
+     const torch::Tensor& campos,
+     const bool prefiltered,
++    const float sample_range,
+     const bool debug);
+ 
+ std::tuple<int, int, int, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+@@ -146,6 +183,7 @@ SampleRasterizedDepthCUDA(
+     const int image_width,
+     const torch::Tensor& campos,
+     const bool prefiltered,
++    const float sample_range,
+     const bool debug);
+ 
+ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+diff --git a/setup.py b/setup.py
+index 633b9ee..9d8d3ef 100755
+--- a/setup.py
++++ b/setup.py
+@@ -4,11 +4,11 @@ from torch.utils.cpp_extension import BuildExtension, CUDAExtension
+ 
+ 
+ setup(
+-    name="diff_gaussian_rasterization_ours",
+-    packages=["diff_gaussian_rasterization_ours"],
++    name="diff_gaussian_rasterization_ours_stochastic",
++    packages=["diff_gaussian_rasterization_ours_stochastic"],
+     ext_modules=[
+         CUDAExtension(
+-            name="diff_gaussian_rasterization_ours._C",
++            name="diff_gaussian_rasterization_ours_stochastic._C",
+             sources=[
+                 "cuda_rasterizer/rasterizer_impl.cu",
+                 "cuda_rasterizer/render_forward.cu",

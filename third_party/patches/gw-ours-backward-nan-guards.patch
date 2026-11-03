@@ -1,0 +1,65 @@
+Finite gradients in our tau-isosurface rasterizer's backward pass, as a patch on Gaussian Wrapping's
+`submodules/diff-gaussian-rasterization_ours` after gw-ours-stochastic.patch (github.com/diego1401/GaussianWrapping
+@ f443b28; Inria/MPII Gaussian-Splatting License, LICENSE.md there): the conditioning check on tiny scales restored,
+a zero-length camera-space normal's term dropped, and a variance that rounds negative clamped at 0.
+scripts/install.sh applies it after gw-ours-stochastic.patch.
+
+diff --git a/cuda_rasterizer/render_backward.cu b/cuda_rasterizer/render_backward.cu
+index 61c5405..e907817 100644
+--- a/cuda_rasterizer/render_backward.cu
++++ b/cuda_rasterizer/render_backward.cu
+@@ -358,8 +358,10 @@ __global__ void computeCov2DCUDA(
+         S_inv[2][2] = __frcp_rn(scale_local[2]);
+ 
+         min_id = find_min_from_triple(scale_local);
+-        // well_conditioned = scale_local[min_id] > 1E-7;
+-        well_conditioned = true;
++        // NAN_GUARD: the forced `= true` routed degenerate Gaussians (tiny min
++        // scale, ill-conditioned Vrk_inv) into the raw-division path, producing
++        // inf/NaN scale gradients. Restore the designed conditioning check.
++        well_conditioned = scale_local[min_id] > 1E-7;
+ 
+         // Normalize quaternion to get valid rotation
+         rot     = rotations[idx];
+@@ -468,6 +470,11 @@ __global__ void computeCov2DCUDA(
+         normal_vector                   = glm::normalize(cam_normal_vector);
+         float rlv                       = rnorm3df(normal_vector.x, normal_vector.y, normal_vector.z);
+         glm::vec3 dL_dcam_normal_vector = (dL_dnormal - normal_vector * glm::dot(normal_vector, dL_dnormal)) * rlv;
++        // NAN_GUARD: a zero-length cam_normal makes rlv inf (or NaN), which
++        // poisons dL_dscales for this Gaussian. Drop the normal term instead.
++        // `!(rlv < 1e6f)` catches both inf and NaN.
++        if (!(rlv < 1e6f))
++            dL_dcam_normal_vector = glm::vec3(0.f, 0.f, 0.f);
+         glm::vec3 dL_dray_normal_vector = glm::transpose(nJ) * dL_dcam_normal_vector;
+         dL_dnJ                          = glm::outerProduct(dL_dcam_normal_vector, ray_normal_vector);
+         float dL_dfactor_normal         = plane.x * (-dL_dray_normal_vector.x + dL_dray_plane.x) + plane.y * (-dL_dray_normal_vector.y + dL_dray_plane.y);
+@@ -484,7 +491,10 @@ __global__ void computeCov2DCUDA(
+         glm::vec3 dL_duvh_plane = 2 * (-aux) * uvh_m_vb                                                   // Denominator
+                                   + (cov_cam_inv / clamp_vb) * glm::transpose(nJ_inv) * dL_dplane_append; // Numerator
+         // rsigmat = sqrtf(vb / ray_len2);
+-        const float rsigmat         = sqrtf(vb / ray_len2);
++        // NAN_GUARD: vb >= 0 mathematically (quadratic form over the PSD
++        // cov_cam_inv) but float error under ill-conditioning can tip it
++        // negative, and sqrt of that is NaN.
++        const float rsigmat         = sqrtf(fmaxf(vb, 0.0f) / ray_len2);
+         float dL_dray_len2_sigma_x2 = -dL_drsigma * rsigmat / ray_len2;
+         float dL_du_sigma           = dL_dray_len2_sigma_x2 * u;
+         float dL_dv_sigma           = dL_dray_len2_sigma_x2 * v;
+@@ -523,12 +533,15 @@ __global__ void computeCov2DCUDA(
+             //                                     + Vrk_inv * W_uvh * dL_dvb);
+             dL_dVrk = -glm::outerProduct(Vrk_inv * W_uvh,
+                                          Vrk_inv * (W * glm::transpose(nJ_inv) * dL_dplane_append + W_uvh * dL_dvb_xvb));
+-            dL_dVrk = dL_dVrk / vb;
++            // NAN_GUARD: raw /vb explodes when vb ~ 0; clamp_vb (>= 1e-7) is
++            // already used for the same denominator nearby.
++            dL_dVrk = dL_dVrk / clamp_vb;
+             dL_dr   = glm::vec3(0.f, 0.f, 0.f);
+         } else {
+             dL_dVrk                        = glm::mat3(0, 0, 0, 0, 0, 0, 0, 0, 0);
+             glm::vec3 nJ_inv_dL_dplane_xvb = glm::transpose(nJ_inv) * glm::vec3(dL_dplane.x, dL_dplane.y, 0);
+-            glm::mat3 dL_dVrk_inv          = glm::outerProduct(W_uvh, W_uvh * dL_dvb_xvb + W * nJ_inv_dL_dplane_xvb) / vb;
++            // NAN_GUARD: same raw-/vb division as the well-conditioned branch.
++            glm::mat3 dL_dVrk_inv          = glm::outerProduct(W_uvh, W_uvh * dL_dvb_xvb + W * nJ_inv_dL_dplane_xvb) / clamp_vb;
+             if (scales) {
+                 glm::vec3 eigenvector_min = R[min_id];
+                 dL_dr                     = (dL_dVrk_inv + glm::transpose(dL_dVrk_inv)) * eigenvector_min;

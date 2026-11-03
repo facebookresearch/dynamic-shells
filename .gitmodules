@@ -1,0 +1,12 @@
+[submodule "third_party/shape-of-motion"]
+	path = third_party/shape-of-motion
+	url = https://github.com/vye16/shape-of-motion.git
+[submodule "third_party/gaussian-wrapping"]
+	path = third_party/gaussian-wrapping
+	url = https://github.com/diego1401/GaussianWrapping.git
+[submodule "third_party/dynamic-3d-gaussians"]
+	path = third_party/dynamic-3d-gaussians
+	url = https://github.com/JonathonLuiten/Dynamic3DGaussians.git
+[submodule "third_party/diff-gaussian-rasterization-w-depth"]
+	path = third_party/diff-gaussian-rasterization-w-depth
+	url = https://github.com/JonathonLuiten/diff-gaussian-rasterization-w-depth.git

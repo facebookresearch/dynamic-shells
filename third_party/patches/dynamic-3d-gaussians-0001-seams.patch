@@ -1,0 +1,187 @@
+dynamic-3d-gaussians-0001-seams.patch -- applies to JonathonLuiten/Dynamic3DGaussians @ 7dbbd4d
+(git apply / patch -p1). Inert at its defaults: with open3d installed and no seam
+set, train() runs the same operations in the same order as upstream.
+
+Seams (all in train.py unless noted):
+  1. DATA_ROOT / OUTPUT_ROOT module globals (defaults ./data, ./output);
+     helpers.save_params takes output_root (default ./output), train() passes OUTPUT_ROOT.
+  2. RENDER_HOOK module global + render(rendervar, data, mode): every rasterizer
+     call in get_loss ('rgb', 'seg') and report_progress ('report') goes through it.
+     None = their GaussianRasterizer. A hook returns (im, radius, depth).
+  3. get_dataset entries also carry 'k', 'w2c' (as read from train_meta.json) and 't'.
+  4. helpers.py: open3d optional; o3d_knn falls back to sklearn_knn (kd-tree,
+     squared distances, self excluded) only when open3d cannot be imported.
+  5. get_loss(..., weights=None): a dict replacing some of their loss weights by
+     name ('im', 'seg', 'rigid', 'rot', 'iso', 'floor', 'bg', 'soft_col_cons');
+     an unknown name raises. None = their weights, the same operations.
+
+diff --git a/helpers.py b/helpers.py
+index f11a2ae..e086888 100644
+--- a/helpers.py
++++ b/helpers.py
+@@ -1,6 +1,9 @@
+ import torch
+ import os
+-import open3d as o3d
++try:
++    import open3d as o3d
++except ImportError:  # open3d is optional: o3d_knn falls back to scikit-learn
++    o3d = None
+ import numpy as np
+ from diff_gaussian_rasterization import GaussianRasterizationSettings as Camera
+ 
+@@ -70,6 +73,8 @@ def quat_mult(q1, q2):
+ 
+ 
+ def o3d_knn(pts, num_knn):
++    if o3d is None:
++        return sklearn_knn(pts, num_knn)
+     indices = []
+     sq_dists = []
+     pcd = o3d.geometry.PointCloud()
+@@ -82,6 +87,14 @@ def o3d_knn(pts, num_knn):
+     return np.array(sq_dists), np.array(indices)
+ 
+ 
++def sklearn_knn(pts, num_knn):
++    # Same contract as o3d_knn: squared distances and indices of the num_knn nearest points, self excluded.
++    from sklearn.neighbors import NearestNeighbors
++    pts = np.ascontiguousarray(pts, np.float64)
++    dists, indices = NearestNeighbors(n_neighbors=num_knn + 1, algorithm='kd_tree').fit(pts).kneighbors(pts)
++    return dists[:, 1:] ** 2, indices[:, 1:]
++
++
+ def params2cpu(params, is_initial_timestep):
+     if is_initial_timestep:
+         res = {k: v.detach().cpu().contiguous().numpy() for k, v in params.items()}
+@@ -91,12 +104,12 @@ def params2cpu(params, is_initial_timestep):
+     return res
+ 
+ 
+-def save_params(output_params, seq, exp):
++def save_params(output_params, seq, exp, output_root="./output"):
+     to_save = {}
+     for k in output_params[0].keys():
+         if k in output_params[1].keys():
+             to_save[k] = np.stack([params[k] for params in output_params])
+         else:
+             to_save[k] = output_params[0][k]
+-    os.makedirs(f"./output/{exp}/{seq}", exist_ok=True)
+-    np.savez(f"./output/{exp}/{seq}/params", **to_save)
++    os.makedirs(f"{output_root}/{exp}/{seq}", exist_ok=True)
++    np.savez(f"{output_root}/{exp}/{seq}/params", **to_save)
+diff --git a/train.py b/train.py
+index d4b0ed9..480716b 100644
+--- a/train.py
++++ b/train.py
+@@ -11,6 +11,18 @@ from helpers import setup_camera, l1_loss_v1, l1_loss_v2, weighted_l2_loss_v1, w
+     o3d_knn, params2rendervar, params2cpu, save_params
+ from external import calc_ssim, calc_psnr, build_rotation, densify, update_params_and_optimizer
+ 
++# Seams for wrappers. Inert at these defaults.
++DATA_ROOT = "./data"
++OUTPUT_ROOT = "./output"
++RENDER_HOOK = None  # callable(rendervar, data, mode) -> (im, radius, depth); None = their rasterizer
++
++
++def render(rendervar, data, mode):
++    # mode: 'rgb' | 'seg' (get_loss) or 'report' (report_progress); data: a get_dataset entry.
++    if RENDER_HOOK is not None:
++        return RENDER_HOOK(rendervar, data, mode)
++    return Renderer(raster_settings=data['cam'])(**rendervar)
++
+ 
+ def get_dataset(t, md, seq):
+     dataset = []
+@@ -18,12 +30,12 @@ def get_dataset(t, md, seq):
+         w, h, k, w2c = md['w'], md['h'], md['k'][t][c], md['w2c'][t][c]
+         cam = setup_camera(w, h, k, w2c, near=1.0, far=100)
+         fn = md['fn'][t][c]
+-        im = np.array(copy.deepcopy(Image.open(f"./data/{seq}/ims/{fn}")))
++        im = np.array(copy.deepcopy(Image.open(f"{DATA_ROOT}/{seq}/ims/{fn}")))
+         im = torch.tensor(im).float().cuda().permute(2, 0, 1) / 255
+-        seg = np.array(copy.deepcopy(Image.open(f"./data/{seq}/seg/{fn.replace('.jpg', '.png')}"))).astype(np.float32)
++        seg = np.array(copy.deepcopy(Image.open(f"{DATA_ROOT}/{seq}/seg/{fn.replace('.jpg', '.png')}"))).astype(np.float32)
+         seg = torch.tensor(seg).float().cuda()
+         seg_col = torch.stack((seg, torch.zeros_like(seg), 1 - seg))
+-        dataset.append({'cam': cam, 'im': im, 'seg': seg_col, 'id': c})
++        dataset.append({'cam': cam, 'im': im, 'seg': seg_col, 'id': c, 'k': k, 'w2c': w2c, 't': t})
+     return dataset
+ 
+ 
+@@ -35,7 +47,7 @@ def get_batch(todo_dataset, dataset):
+ 
+ 
+ def initialize_params(seq, md):
+-    init_pt_cld = np.load(f"./data/{seq}/init_pt_cld.npz")["data"]
++    init_pt_cld = np.load(f"{DATA_ROOT}/{seq}/init_pt_cld.npz")["data"]
+     seg = init_pt_cld[:, 6]
+     max_cams = 50
+     sq_dist, _ = o3d_knn(init_pt_cld[:, :3], 3)
+@@ -76,12 +88,12 @@ def initialize_optimizer(params, variables):
+     return torch.optim.Adam(param_groups, lr=0.0, eps=1e-15)
+ 
+ 
+-def get_loss(params, curr_data, variables, is_initial_timestep):
++def get_loss(params, curr_data, variables, is_initial_timestep, weights=None):
+     losses = {}
+ 
+     rendervar = params2rendervar(params)
+     rendervar['means2D'].retain_grad()
+-    im, radius, _, = Renderer(raster_settings=curr_data['cam'])(**rendervar)
++    im, radius, _, = render(rendervar, curr_data, 'rgb')
+     curr_id = curr_data['id']
+     im = torch.exp(params['cam_m'][curr_id])[:, None, None] * im + params['cam_c'][curr_id][:, None, None]
+     losses['im'] = 0.8 * l1_loss_v1(im, curr_data['im']) + 0.2 * (1.0 - calc_ssim(im, curr_data['im']))
+@@ -89,7 +101,7 @@ def get_loss(params, curr_data, variables, is_initial_timestep):
+ 
+     segrendervar = params2rendervar(params)
+     segrendervar['colors_precomp'] = params['seg_colors']
+-    seg, _, _, = Renderer(raster_settings=curr_data['cam'])(**segrendervar)
++    seg, _, _, = render(segrendervar, curr_data, 'seg')
+     losses['seg'] = 0.8 * l1_loss_v1(seg, curr_data['seg']) + 0.2 * (1.0 - calc_ssim(seg, curr_data['seg']))
+ 
+     if not is_initial_timestep:
+@@ -121,6 +133,11 @@ def get_loss(params, curr_data, variables, is_initial_timestep):
+ 
+     loss_weights = {'im': 1.0, 'seg': 3.0, 'rigid': 4.0, 'rot': 4.0, 'iso': 2.0, 'floor': 2.0, 'bg': 20.0,
+                     'soft_col_cons': 0.01}
++    if weights is not None:  # some of these replaced, by name (0 turns a term off)
++        unknown = set(weights) - set(loss_weights)
++        if unknown:
++            raise ValueError(f"get_loss: no loss term {sorted(unknown)}")
++        loss_weights = {**loss_weights, **weights}
+     loss = sum([loss_weights[k] * v for k, v in losses.items()])
+     seen = radius > 0
+     variables['max_2D_radius'][seen] = torch.max(radius[seen], variables['max_2D_radius'][seen])
+@@ -176,7 +193,7 @@ def initialize_post_first_timestep(params, variables, optimizer, num_knn=20):
+ 
+ def report_progress(params, data, i, progress_bar, every_i=100):
+     if i % every_i == 0:
+-        im, _, _, = Renderer(raster_settings=data['cam'])(**params2rendervar(params))
++        im, _, _, = render(params2rendervar(params), data, 'report')
+         curr_id = data['id']
+         im = torch.exp(params['cam_m'][curr_id])[:, None, None] * im + params['cam_c'][curr_id][:, None, None]
+         psnr = calc_psnr(im, data['im']).mean()
+@@ -185,10 +202,10 @@ def report_progress(params, data, i, progress_bar, every_i=100):
+ 
+ 
+ def train(seq, exp):
+-    if os.path.exists(f"./output/{exp}/{seq}"):
++    if os.path.exists(f"{OUTPUT_ROOT}/{exp}/{seq}"):
+         print(f"Experiment '{exp}' for sequence '{seq}' already exists. Exiting.")
+         return
+-    md = json.load(open(f"./data/{seq}/train_meta.json", 'r'))  # metadata
++    md = json.load(open(f"{DATA_ROOT}/{seq}/train_meta.json", 'r'))  # metadata
+     num_timesteps = len(md['fn'])
+     params, variables = initialize_params(seq, md)
+     optimizer = initialize_optimizer(params, variables)
+@@ -215,7 +232,7 @@ def train(seq, exp):
+         output_params.append(params2cpu(params, is_initial_timestep))
+         if is_initial_timestep:
+             variables = initialize_post_first_timestep(params, variables, optimizer)
+-    save_params(output_params, seq, exp)
++    save_params(output_params, seq, exp, OUTPUT_ROOT)
+ 
+ 
+ if __name__ == "__main__":

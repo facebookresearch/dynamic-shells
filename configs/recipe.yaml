@@ -1,0 +1,141 @@
+# Dynamic Shells: the method's settings, on both inputs. `python -m scripts.train` reads this file by default.
+# Keys are command-line flags; a value here overrides the flag's default, `0` or `false` turns a term off. `shells`
+# holds the settings both fits share; `som` and `d3dgs.refine` the schedule, the upstream's own flags and the weights
+# that differ per input; `d3dgs.track` the multi-view tracker, whole. `docs/method.md` names the paper's symbol for
+# each term.
+
+# The post-processing made from every fit after training, besides the loop's own mesh (`live`): `live`'s foreground
+# Taubin-smoothed (lambda 0.5, mu -0.53, 10 iterations, the same operator at every frame), then simplified by sequence
+# QSlim to 41% of its faces, one connectivity for the whole sequence, with a UV texture (scripts.extract RUN tqslim;
+# scripts.texture RUN tqslim fits the 256 x 256 atlas).
+post: [tqslim]
+
+shells:
+  # Rendering: the Gaussians are drawn with the tau-isosurface rasterizer and a 3D low-pass filter.
+  rendering.ours.on: true
+  rendering.mip.on: true
+  core.robust.on: true
+
+  # Thin shells: the isosurface loss (L_iso), its depth-normal and normal-field companions, transmittance pruning.
+  geometry.isosurface.w: 0.05
+  geometry.isosurface.cos-min: 0.0  # at every ray, grazing ones included
+  geometry.depth-normal.w: 0.05
+  geometry.normal-field.w: 0.05
+  particle-control.prune.mode: frac
+  particle-control.prune.frac: 0.05
+
+  # The mesh in the loop: pivots, persistent clusters (kappa = cluster-tolerance), carving, tearing.
+  milo.cluster-tolerance: 1.0
+  milo.split-fg-bg: separate
+  shared.pivot-graph.split-fg-bg: separate
+  milo.carve-fix: true
+  milo.cluster-min-faces: 50
+
+  # Shell regularisers on every tetrahedron: shape (L_tet), inversion (L_inv), temporal ARAP, rigid edges (L_edge).
+  mesh.jacobian.eps: 0.5
+  mesh.temporal-arap.slide: false
+
+  # The frozen shell: after 5/6 of the schedule the connectivity stays fixed and training runs 1.5x that last part.
+  core.trainer.freeze-shell-after: 0.8333333
+  core.trainer.frozen-scale: 1.5
+
+som:
+  # Shape of Motion (monocular): 600 epochs, density control over the first 150.
+  num-epochs: 600
+  core.trainer.control-epochs: 150
+  optim.densify-xys-grad-threshold: 9.0e-05
+  tracks.half-pixel.on: true
+
+  geometry.isosurface.num-views: 8
+  geometry.normal-field.num-views: 8
+  geometry.normal-prior.w: 0.05
+  milo.num-views: 8
+  milo.cluster-stride: 1
+  # The schedule: the isosurface loss starts once density control is over (its 150 epochs), the transmittance-prune
+  # rounds once densification is (min(150 epochs x steps per epoch, Shape of Motion's stop_control_steps = 4,000)).
+  geometry.isosurface.after-control: true
+  particle-control.prune.after-densify: true
+
+  mesh.canonical.w-shape: 0.025
+  mesh.posed.w-shape: 0.0025
+  mesh.motion.w-volume: 0.0025
+  mesh.jacobian.w-inversion: 0.05
+  mesh.laplacian.w: 0.025
+  mesh.temporal-arap.w: 0.25
+  mesh.depth-normal.w-depth: 0.0125
+  mesh.depth-normal.w-normal: 0.0125
+  mesh.prior-depth.w: 0.125
+  mesh.prior-normal.w: 0.0125
+  rigidity.rigid-edge.mode: persist
+  rigidity.rigid-edge.w: 0.1
+
+d3dgs.track:
+  # Dynamic 3D Gaussians' tracker (multi-view): frame 0 from Gaussian Wrapping with its appearance (its fit of each
+  # scene's frame 0, under `panoptic-frame0/` of the data root), then each frame from the last, with the shell terms
+  # on every tetrahedron. Frame 0 runs gw0-adapt-iters (5,000) iterations on Gaussian Wrapping's fit, its means,
+  # rotations and scales fixed, our terms from iteration 0 and the mesh from normal-warmup (3,000); iters[0] is then
+  # unused. Each later frame runs iters[1] (2,000) iterations of their loss alone, then module-iters (2,000) with ours.
+  # Its shell freezes after frame 0 by its own rule; the fits' longer frozen phase does not apply (frozen-scale 1).
+  # Its mesh settings are the fits' (`shells`): separate foreground and background, the carve fix, the 50-face filter
+  # at its freeze.
+  iters: [10000, 2000]
+  num-frames: 0
+  gw0-root: panoptic-frame0
+  gw0-train-appearance: true
+  core.trainer.frozen-scale: 1.0
+
+  rendering.ours.on: true
+  rendering.mip.on: true
+  core.robust.on: true
+  geometry.isosurface.w: 0.05
+  geometry.isosurface.cos-min: 0.0
+  geometry.depth-normal.w: 0.05
+  geometry.normal-field.w: 0.05
+  milo.cluster-tolerance: 1.0
+  milo.min-carve-frames: 1
+  milo.split-fg-bg: separate
+  shared.pivot-graph.split-fg-bg: separate
+  milo.carve-fix: true
+  milo.cluster-min-faces: 50
+  mesh.depth-normal.w-depth: 0.05
+  mesh.depth-normal.w-normal: 0.05
+  mesh.canonical.w-shape: 0.1
+  mesh.posed.w-shape: 0.01
+  mesh.motion.w-volume: 0.01
+  mesh.jacobian.w-inversion: 1.0
+  mesh.jacobian.eps: 0.5
+  mesh.laplacian.w: 0.1
+  rigidity.rigid-edge.mode: persist
+  rigidity.rigid-edge.w: 0.1
+
+d3dgs.refine:
+  # The joint fit of every frame from the tracker: 120 epochs, density control over the first 10.
+  num-epochs: 120
+  num-frames: 0
+  core.trainer.control-epochs: 10
+  control-every: 500
+  lr-decay: 0.01
+  max-scale-growth: 1.0  # the scale guard: rows that grow past 1 m during the fit are pruned, before the freeze only
+  colour-reset: true
+  freeze-colours: false
+  freeze-shape: false
+  image-only: false
+  checkpoint-minutes: 20
+
+  mesh.canonical.w-shape: 0.1
+  mesh.canonical.scope: fg  # the canonical shape term on the foreground tets only
+  mesh.posed.w-shape: 0.01
+  mesh.motion.w-volume: 0.01
+  mesh.jacobian.w-inversion: 1.0
+  mesh.laplacian.w: 0.1
+  mesh.temporal-arap.w: 1.0
+  mesh.depth-normal.w-depth: 0.05
+  mesh.depth-normal.w-normal: 0.05
+  rigidity.rigid-edge.mode: persist  # the kappa hinge, kappa 1 = milo.cluster-tolerance
+  rigidity.rigid-edge.w: 0.1
+
+  # Panoptic only: the background Gaussians no training camera sees well may not grow past their fit-start size, so
+  # they cannot veil the held-out cameras (a loss; nothing is held or removed).
+  bg-growth-w: 0.01
+  bg-growth-k: 1.0
+  bg-cull-big: 1  # at fit start (never after a resume): drop background Gaussians larger than 1 m outside the camera dome

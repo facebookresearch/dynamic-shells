@@ -1,0 +1,41 @@
+diff --git a/flow3d/metrics.py b/flow3d/metrics.py
+index 26efade..3ac20e4 100644
+--- a/flow3d/metrics.py
++++ b/flow3d/metrics.py
+@@ -121,6 +121,8 @@ class mPSNR(PeakSignalNoiseRatio):
+         """Compute peak signal-to-noise ratio over state."""
+         sum_squared_error = dim_zero_cat(self.sum_squared_error)
+         total = dim_zero_cat(self.total)
++        keep = total > 0
++        sum_squared_error, total = sum_squared_error[keep], total[keep]
+         return -10.0 * torch.log(sum_squared_error / total).mean() / np.log(10.0)
+ 
+ 
+@@ -273,10 +275,10 @@ class mLPIPS(Metric):
+ 
+     def compute(self) -> torch.Tensor:
+         """Compute final perceptual similarity metric."""
+-        return (
+-            torch.tensor(self.sum_scores, device=self.device)
+-            / torch.tensor(self.total, device=self.device)
+-        ).mean()
++        scores = torch.tensor(self.sum_scores, device=self.device)
++        total = torch.tensor(self.total, device=self.device)
++        keep = total > 0
++        return (scores[keep] / total[keep]).mean()
+ 
+ 
+ class PCK(Metric):
+diff --git a/flow3d/trajectories.py b/flow3d/trajectories.py
+index 4875b62..3f0cad3 100644
+--- a/flow3d/trajectories.py
++++ b/flow3d/trajectories.py
+@@ -145,7 +145,7 @@ def get_arc_w2cs(
+         / 180.0
+         * torch.pi
+     )
+-    positions = torch.einsum(
++    positions = lookat + torch.einsum(
+         "nij,j->ni",
+         roma.rotvec_to_rotmat(thetas[:, None] * up[None]),
+         ref_position - lookat,
